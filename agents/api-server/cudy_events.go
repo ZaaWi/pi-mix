@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -14,6 +16,37 @@ import (
 
 	"github.com/redis/go-redis/v9"
 )
+
+// Durable Cudy bookkeeping keys. The event ZSET is high-frequency, so link
+// timers live in a hash that cannot be evicted by a busy client timeline.
+const (
+	cudyStateMetaKey     = "pi-mix:cudy:state_meta"
+	cudyClientsKey       = "pi-mix:cudy:clients"
+	cudyConfigKey        = "pi-mix:cudy:config"
+	cudyClientLeaveDelay = int64(10 * 60)
+)
+
+// redisHashStore is the subset of the Redis client used by the Cudy hash
+// backed features. It is an interface so the config/state logic is testable
+// without a live Redis.
+type redisHashStore interface {
+	HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd
+	HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd
+}
+
+// cudyStoreOverride lets tests exercise the hash-backed paths without a live
+// Redis. Production always uses historyCache.
+var cudyStoreOverride redisHashStore
+
+func cudyHashStore() redisHashStore {
+	if cudyStoreOverride != nil {
+		return cudyStoreOverride
+	}
+	if historyCache == nil {
+		return nil
+	}
+	return historyCache
+}
 
 // cudyEvent is one flattened cudy/events/<kind> payload. Events are published
 // non-retained, so the API persists them in Redis and keeps a small in-memory
@@ -178,7 +211,9 @@ func handleCudyEvent(topic string, payload []byte) {
 	emitCudyEvent(ev)
 }
 
-// emitCudyEvent normalizes, deduplicates, stores and broadcasts one event.
+// emitCudyEvent normalizes, deduplicates and queues one event. Client leaves
+// are held for a debounce window so a client roaming between radios/APs does
+// not produce a spurious leave/join pair.
 func emitCudyEvent(ev cudyEvent) {
 	if ev == nil || ev.kind() == "" {
 		return
@@ -193,12 +228,91 @@ func emitCudyEvent(ev cudyEvent) {
 	for _, field := range cudySensitiveFields {
 		delete(ev, field)
 	}
+	mac := cudyEventString(ev, "mac")
+	switch ev.kind() {
+	case "client_leave":
+		if mac != "" {
+			queuePendingClientLeave(mac, ev, now+cudyClientLeaveDelay)
+			return
+		}
+	case "client_join":
+		if mac != "" {
+			cancelPendingClientLeave(mac)
+		}
+	}
+	emitCudyEventNow(ev, now)
+}
+
+// emitCudyEventNow performs the actual dedup, persistence and broadcast.
+func emitCudyEventNow(ev cudyEvent, now int64) {
 	if cudyEventDuplicate(ev, now) {
 		return
 	}
 	cudyEventRing.add(ev)
 	persistCudyEvent(ev)
+	updateCudyMeta(ev)
 	broadcast(map[string]interface{}{"sensor": "cudy_event", "data": ev})
+}
+
+type pendingClientLeave struct {
+	event cudyEvent
+	due   int64
+}
+
+var cudyPendingLeaves = struct {
+	mu    sync.Mutex
+	byMAC map[string]pendingClientLeave
+}{byMAC: make(map[string]pendingClientLeave)}
+
+func queuePendingClientLeave(mac string, ev cudyEvent, due int64) {
+	cudyPendingLeaves.mu.Lock()
+	cudyPendingLeaves.byMAC[mac] = pendingClientLeave{event: ev, due: due}
+	cudyPendingLeaves.mu.Unlock()
+}
+
+func cancelPendingClientLeave(mac string) {
+	cudyPendingLeaves.mu.Lock()
+	delete(cudyPendingLeaves.byMAC, mac)
+	cudyPendingLeaves.mu.Unlock()
+}
+
+// flushPendingLeaves persists leaves whose debounce window has elapsed and
+// returns how many were emitted.
+func flushPendingLeaves(now int64) int {
+	var ready []cudyEvent
+	cudyPendingLeaves.mu.Lock()
+	for mac, pending := range cudyPendingLeaves.byMAC {
+		if now >= pending.due {
+			ready = append(ready, pending.event)
+			delete(cudyPendingLeaves.byMAC, mac)
+		}
+	}
+	cudyPendingLeaves.mu.Unlock()
+	for _, ev := range ready {
+		emitCudyEventNow(ev, now)
+	}
+	return len(ready)
+}
+
+func pendingClientLeaveCount() int {
+	cudyPendingLeaves.mu.Lock()
+	defer cudyPendingLeaves.mu.Unlock()
+	return len(cudyPendingLeaves.byMAC)
+}
+
+func cudyPendingLeavesLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		flushPendingLeaves(time.Now().Unix())
+	}
+}
+
+// resetCudyPendingLeaves drops queued leaves (tests and full resets).
+func resetCudyPendingLeaves() {
+	cudyPendingLeaves.mu.Lock()
+	cudyPendingLeaves.byMAC = make(map[string]pendingClientLeave)
+	cudyPendingLeaves.mu.Unlock()
 }
 
 // persistCudyEvent writes the event to the Redis ZSET and trims the retention
@@ -219,6 +333,221 @@ func persistCudyEvent(ev cudyEvent) {
 	pipe.ZRemRangeByScore(ctx, cudyEventsKey, "-inf", trimBefore)
 	if _, err := pipe.Exec(ctx); err != nil {
 		log.Printf("cudy event persist failed: %v", err)
+	}
+}
+
+// cudyStateMeta is the durable link bookkeeping exposed with the event
+// timeline. Keeping it in a hash means a busy client/cell event stream can
+// never evict the cell/IP/reconnect timers past the bounded event window.
+type cudyStateMeta struct {
+	CurrentCellID   string
+	CellSinceTS     int64
+	CurrentPublicIP string
+	IPSinceTS       int64
+	LastReconnectTS int64
+	LastRebootTS    int64
+}
+
+var (
+	cudyMetaMu sync.Mutex
+	cudyMeta   cudyStateMeta
+)
+
+func parseMetaInt(s string) int64 {
+	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	return n
+}
+
+func loadCudyStateMeta(ctx context.Context, store redisHashStore) cudyStateMeta {
+	var meta cudyStateMeta
+	if store == nil {
+		return meta
+	}
+	vals, err := store.HGetAll(ctx, cudyStateMetaKey).Result()
+	if err != nil {
+		log.Printf("cudy state meta load failed: %v", err)
+		return meta
+	}
+	meta.CurrentCellID = vals["current_cell_id"]
+	meta.CurrentPublicIP = vals["current_public_ip"]
+	meta.CellSinceTS = parseMetaInt(vals["cell_since_ts"])
+	meta.IPSinceTS = parseMetaInt(vals["ip_since_ts"])
+	meta.LastReconnectTS = parseMetaInt(vals["last_reconnect_ts"])
+	meta.LastRebootTS = parseMetaInt(vals["last_reboot_ts"])
+	return meta
+}
+
+func saveCudyStateMeta(ctx context.Context, store redisHashStore, meta cudyStateMeta) {
+	if store == nil {
+		return
+	}
+	_, err := store.HSet(ctx, cudyStateMetaKey,
+		"current_cell_id", meta.CurrentCellID,
+		"cell_since_ts", strconv.FormatInt(meta.CellSinceTS, 10),
+		"current_public_ip", meta.CurrentPublicIP,
+		"ip_since_ts", strconv.FormatInt(meta.IPSinceTS, 10),
+		"last_reconnect_ts", strconv.FormatInt(meta.LastReconnectTS, 10),
+		"last_reboot_ts", strconv.FormatInt(meta.LastRebootTS, 10),
+	).Result()
+	if err != nil {
+		log.Printf("cudy state meta save failed: %v", err)
+	}
+}
+
+// hydrateCudyState loads the durable link timers and seeds the state-diff
+// baseline so an API restart does not forget the current cell or public IP.
+func hydrateCudyState(ctx context.Context, store redisHashStore) {
+	meta := loadCudyStateMeta(ctx, store)
+	cudyMetaMu.Lock()
+	cudyMeta = meta
+	cudyMetaMu.Unlock()
+
+	cudyDerivedMu.Lock()
+	if meta.CurrentCellID != "" {
+		cudyDerived.cellID = meta.CurrentCellID
+	}
+	if meta.CurrentPublicIP != "" {
+		cudyDerived.publicIP = meta.CurrentPublicIP
+	}
+	cudyDerivedMu.Unlock()
+}
+
+func cudyMetaSnapshot() cudyStateMeta {
+	cudyMetaMu.Lock()
+	defer cudyMetaMu.Unlock()
+	return cudyMeta
+}
+
+func saveCudyMetaSnapshot(meta cudyStateMeta) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	saveCudyStateMeta(ctx, cudyHashStore(), meta)
+}
+
+// updateCudyMeta advances the durable link timers for a stored event.
+func updateCudyMeta(ev cudyEvent) {
+	ts := ev.ts()
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+	cudyMetaMu.Lock()
+	changed := false
+	switch ev.kind() {
+	case "connectivity":
+		if cudyEventString(ev, "state") == "up" {
+			cudyMeta.LastReconnectTS = ts
+			changed = true
+		}
+	case "public_ip":
+		if ip := cudyEventString(ev, "current"); ip != "" && ip != cudyMeta.CurrentPublicIP {
+			cudyMeta.CurrentPublicIP = ip
+			cudyMeta.IPSinceTS = ts
+			changed = true
+		}
+	case "cell_change":
+		if id := cudyEventString(ev, "cell_id"); id != "" && id != cudyMeta.CurrentCellID {
+			cudyMeta.CurrentCellID = id
+			cudyMeta.CellSinceTS = ts
+			changed = true
+		}
+	case "reboot":
+		cudyMeta.LastRebootTS = ts
+		changed = true
+	}
+	snapshot := cudyMeta
+	cudyMetaMu.Unlock()
+	if changed {
+		saveCudyMetaSnapshot(snapshot)
+	}
+}
+
+// seedCudyMeta records the first observed cell/IP without emitting an event.
+func seedCudyMeta(cellID, publicIP string, ts int64) {
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+	cudyMetaMu.Lock()
+	changed := false
+	if cellID != "" && cudyMeta.CurrentCellID == "" {
+		cudyMeta.CurrentCellID = cellID
+		cudyMeta.CellSinceTS = ts
+		changed = true
+	}
+	if publicIP != "" && cudyMeta.CurrentPublicIP == "" {
+		cudyMeta.CurrentPublicIP = publicIP
+		cudyMeta.IPSinceTS = ts
+		changed = true
+	}
+	snapshot := cudyMeta
+	cudyMetaMu.Unlock()
+	if changed {
+		saveCudyMetaSnapshot(snapshot)
+	}
+}
+
+func cudyBodyTS(body map[string]interface{}) int64 {
+	if v, ok := body["ts"].(float64); ok && v > 0 {
+		return int64(v)
+	}
+	return time.Now().Unix()
+}
+
+func numericInt64(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	}
+	return 0, false
+}
+
+// persistCudyClientSample stores one client snapshot in a 24h ZSET and hard
+// caps the set at cudyClientMax entries on every write.
+func persistCudyClientSample(sample clientSample) {
+	if historyCache == nil {
+		return
+	}
+	member, err := json.Marshal(sample)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	trimBefore := strconv.FormatInt(time.Now().Unix()-cudyClientWindow, 10)
+	pipe := historyCache.Pipeline()
+	pipe.ZAdd(ctx, cudyClientsKey, redis.Z{Score: float64(sample.TS), Member: string(member)})
+	// Mandatory hard cap: keep only the newest 1440 samples.
+	pipe.ZRemRangeByRank(ctx, cudyClientsKey, 0, -1441)
+	pipe.ZRemRangeByScore(ctx, cudyClientsKey, "-inf", trimBefore)
+	if _, err := pipe.Exec(ctx); err != nil {
+		log.Printf("cudy client history persist failed: %v", err)
+	}
+}
+
+func hydrateCudyClientHistory(ctx context.Context, rdb *redis.Client) {
+	if rdb == nil {
+		return
+	}
+	now := time.Now().Unix()
+	members, err := rdb.ZRangeByScore(ctx, cudyClientsKey, &redis.ZRangeBy{
+		Min: strconv.FormatInt(now-cudyClientWindow, 10),
+		Max: "+inf",
+	}).Result()
+	if err != nil {
+		log.Printf("cudy client history hydrate failed: %v", err)
+		return
+	}
+	for _, member := range members {
+		var sample clientSample
+		if json.Unmarshal([]byte(member), &sample) == nil && sample.TS > 0 {
+			cudyClientRing.add(sample)
+		}
 	}
 }
 
@@ -276,6 +605,68 @@ func getCudyEvents(ctx context.Context, rdb *redis.Client, since int64, kind str
 	return order, nil
 }
 
+// cudyEventSummary computes link timers over the full durable event ZSET so a
+// high-frequency client/cell stream cannot hide older reconnects.
+func cudyEventSummary(ctx context.Context, rdb *redis.Client, now int64) map[string]any {
+	meta := cudyMetaSnapshot()
+	out := map[string]any{
+		"reconnects_24h":    0,
+		"reconnects_7d":     0,
+		"reconnects_30d":    0,
+		"last_reconnect_ts": meta.LastReconnectTS,
+		"cell_since_ts":     meta.CellSinceTS,
+		"ip_since_ts":       meta.IPSinceTS,
+		"last_reboot_ts":    meta.LastRebootTS,
+	}
+	cutoff := now - 30*24*3600
+	events := make([]cudyEvent, 0, 256)
+	if rdb != nil {
+		members, err := rdb.ZRangeByScore(ctx, cudyEventsKey, &redis.ZRangeBy{
+			Min: strconv.FormatInt(cutoff, 10),
+			Max: "+inf",
+		}).Result()
+		if err != nil {
+			log.Printf("cudy event summary: %v", err)
+		} else {
+			for _, member := range members {
+				var ev cudyEvent
+				if json.Unmarshal([]byte(member), &ev) == nil {
+					events = append(events, ev)
+				}
+			}
+		}
+	}
+	if len(events) == 0 {
+		events = cudyEventRing.since(cutoff, "connectivity", 0)
+	}
+
+	var day, week, month int
+	var last int64
+	for _, ev := range events {
+		if ev.kind() != "connectivity" || cudyEventString(ev, "state") != "up" {
+			continue
+		}
+		ts := ev.ts()
+		if ts > last {
+			last = ts
+		}
+		if ts >= now-24*3600 {
+			day++
+		}
+		if ts >= now-7*24*3600 {
+			week++
+		}
+		month++
+	}
+	out["reconnects_24h"] = day
+	out["reconnects_7d"] = week
+	out["reconnects_30d"] = month
+	if last > meta.LastReconnectTS {
+		out["last_reconnect_ts"] = last
+	}
+	return out
+}
+
 func handleCudyEvents(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	since := now - 7*24*3600
@@ -301,7 +692,10 @@ func handleCudyEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"events": events})
+	json.NewEncoder(w).Encode(map[string]any{
+		"events":  events,
+		"summary": cudyEventSummary(ctx, historyCache, now),
+	})
 }
 
 func handleCudyClientsHistory(w http.ResponseWriter, r *http.Request) {
@@ -366,27 +760,62 @@ func clientSampleFromState(body map[string]interface{}) (clientSample, bool) {
 // derivedCudy tracks the previous retained-state values used to synthesize
 // events when the non-retained collector event was missed.
 type derivedCudy struct {
-	connected    bool
-	hasConnected bool
-	publicIP     string
-	cellID       string
-	pcid         interface{}
-	band         interface{}
-	caCount      interface{}
-	sccCount     interface{}
-	clientsInit  bool
-	clients      map[string]bool
+	connected       bool
+	hasConnected    bool
+	connectedSec    int64
+	hasConnectedSec bool
+	publicIP        string
+	cellID          string
+	pcid            interface{}
+	band            interface{}
+	caCount         interface{}
+	sccCount        interface{}
+	clientsInit     bool
+	clients         map[string]bool
+	clientNames     map[string]string
 }
 
 var (
 	cudyDerivedMu sync.Mutex
-	cudyDerived   = derivedCudy{clients: make(map[string]bool)}
+	cudyDerived   = derivedCudy{
+		clients:     make(map[string]bool),
+		clientNames: make(map[string]string),
+	}
 )
 
 func resetCudyDerived() {
 	cudyDerivedMu.Lock()
-	cudyDerived = derivedCudy{clients: make(map[string]bool)}
+	cudyDerived = derivedCudy{
+		clients:     make(map[string]bool),
+		clientNames: make(map[string]string),
+	}
 	cudyDerivedMu.Unlock()
+}
+
+// isPrivateMAC reports whether a MAC is locally administered (randomized).
+func isPrivateMAC(mac string) bool {
+	mac = strings.TrimSpace(mac)
+	if len(mac) < 2 {
+		return false
+	}
+	first := mac[:2]
+	value, err := strconv.ParseUint(first, 16, 8)
+	if err != nil {
+		return false
+	}
+	return value&0x02 != 0
+}
+
+// clientDisplayName falls back to a readable label for randomized MACs that
+// have no DHCP hostname.
+func clientDisplayName(name, mac string) string {
+	if name != "" {
+		return name
+	}
+	if isPrivateMAC(mac) {
+		return "Private MAC"
+	}
+	return ""
 }
 
 func upDown(v bool) string {
@@ -402,6 +831,7 @@ func deriveCudyEvents(area string, body map[string]interface{}) {
 	cudyDerivedMu.Lock()
 	defer cudyDerivedMu.Unlock()
 	now := time.Now().Unix()
+	bodyTS := cudyBodyTS(body)
 
 	switch area {
 	case "cellular":
@@ -419,6 +849,27 @@ func deriveCudyEvents(area string, body map[string]interface{}) {
 			}
 			cudyDerived.connected = connected
 			cudyDerived.hasConnected = true
+		}
+
+		// A sub-60s PDP re-attach leaves "connected" true on both polls but
+		// resets the modem's connected timer.
+		if connected, _ := body["connected"].(bool); connected {
+			if sec, ok := numericInt64(body["connected_seconds"]); ok {
+				if cudyDerived.hasConnectedSec && sec < cudyDerived.connectedSec {
+					emitCudyEvent(cudyEvent{
+						"kind":      "connectivity",
+						"ts":        float64(now),
+						"state":     "up",
+						"previous":  "down",
+						"reason":    "counter_reset",
+						"public_ip": cudyEventString(cudyEvent(body), "public_ip"),
+						"cell_id":   cudyEventString(cudyEvent(body), "cell_id"),
+						"derived":   true,
+					})
+				}
+				cudyDerived.connectedSec = sec
+				cudyDerived.hasConnectedSec = true
+			}
 		}
 
 		if ip := cudyEventString(cudyEvent(body), "public_ip"); ip != "" {
@@ -481,6 +932,7 @@ func deriveCudyEvents(area string, body map[string]interface{}) {
 				cudyDerived.sccCount = sccCount
 			}
 		}
+		seedCudyMeta(cellID, cudyEventString(cudyEvent(body), "public_ip"), bodyTS)
 
 	case "clients":
 		// A capped payload drops clients from the tail, so diffing it would
@@ -506,12 +958,12 @@ func deriveCudyEvents(area string, body map[string]interface{}) {
 				continue
 			}
 			current[mac] = true
-			if name, _ := m["hostname"].(string); name != "" {
-				names[mac] = name
-			}
+			name, _ := m["hostname"].(string)
+			names[mac] = clientDisplayName(name, mac)
 		}
 		if !cudyDerived.clientsInit {
 			cudyDerived.clients = current
+			cudyDerived.clientNames = names
 			cudyDerived.clientsInit = true
 			return
 		}
@@ -528,15 +980,21 @@ func deriveCudyEvents(area string, body map[string]interface{}) {
 		}
 		for mac := range cudyDerived.clients {
 			if !current[mac] {
+				name := cudyDerived.clientNames[mac]
+				if name == "" {
+					name = clientDisplayName("", mac)
+				}
 				emitCudyEvent(cudyEvent{
-					"kind":    "client_leave",
-					"ts":      float64(now),
-					"mac":     mac,
-					"derived": true,
+					"kind":     "client_leave",
+					"ts":       float64(now),
+					"mac":      mac,
+					"hostname": name,
+					"derived":  true,
 				})
 			}
 		}
 		cudyDerived.clients = current
+		cudyDerived.clientNames = names
 	}
 }
 
@@ -548,6 +1006,22 @@ func cudyProjection(delta float64, span int64) (perDay, projected30d float64, ok
 	}
 	perDay = delta / float64(span) * 86400
 	return perDay, perDay * 30, true
+}
+
+// cudyBurnDelta sums pairwise positive counter steps. A negative step is a
+// counter reset (or wrap), so the new counter value is the traffic accumulated
+// since that reset.
+func cudyBurnDelta(points []point) (total float64, reset bool) {
+	for i := 1; i < len(points); i++ {
+		step := points[i].val - points[i-1].val
+		if step >= 0 {
+			total += step
+		} else {
+			reset = true
+			total += points[i].val
+		}
+	}
+	return total, reset
 }
 
 // cudyBurnSummary derives a byte/day rate from the counter history. The router
@@ -570,7 +1044,7 @@ func cudyBurnSummary(ctx context.Context, rdb *redis.Client, start, end int64) m
 		return out
 	}
 	first, last := points[0], points[len(points)-1]
-	delta := last.val - first.val
+	delta, reset := cudyBurnDelta(points)
 	span := last.ts - first.ts
 	out["available"] = true
 	out["source"] = source
@@ -580,7 +1054,8 @@ func cudyBurnSummary(ctx context.Context, rdb *redis.Client, start, end int64) m
 	out["start_bytes"] = first.val
 	out["end_bytes"] = last.val
 	out["delta_bytes"] = delta
-	out["reset"] = delta < 0
+	out["raw_delta_bytes"] = last.val - first.val
+	out["reset"] = reset
 	if perDay, projected, ok := cudyProjection(delta, span); ok {
 		out["bytes_per_day"] = perDay
 		out["projected_30d_bytes"] = projected
@@ -588,6 +1063,36 @@ func cudyBurnSummary(ctx context.Context, rdb *redis.Client, start, end int64) m
 	return out
 }
 
+const (
+	// gcom/config/data renders usage in 0.01 GiB steps.
+	cudyDriftQuantization = 0.01 * float64(1<<30)
+	// Polling skew: telemetry is scraped every 60s, usage config every 300s.
+	// Allow a generous 2 MiB/s of real traffic across that skew.
+	cudyDriftRateTolerance = float64(2 * 1024 * 1024)
+	cudyDriftDefaultSkew   = int64(300)
+)
+
+func cudyNumericTS(v interface{}) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return i
+	case string:
+		i, _ := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return i
+	}
+	return 0
+}
+
+// cudyDriftSummary compares the router's rounded total against telemetry. The
+// comparison is only meaningful within the timestamp skew and quantization
+// tolerance, which are reported so a real drift is still visible.
 func cudyDriftSummary(usage, config map[string]interface{}) map[string]any {
 	out := map[string]any{"available": false}
 	telemetry, ok := usage["total_bytes"].(float64)
@@ -599,10 +1104,25 @@ func cudyDriftSummary(usage, config map[string]interface{}) map[string]any {
 		return out
 	}
 	delta := router - telemetry
+	usageTS := cudyNumericTS(usage["ts"])
+	configTS := cudyNumericTS(config["ts"])
+	skew := cudyDriftDefaultSkew
+	if usageTS > 0 && configTS > 0 {
+		skew = usageTS - configTS
+		if skew < 0 {
+			skew = -skew
+		}
+	}
+	tolerance := cudyDriftQuantization + float64(skew)*cudyDriftRateTolerance
 	out["available"] = true
 	out["router_total_bytes"] = router
 	out["telemetry_total_bytes"] = telemetry
 	out["delta_bytes"] = delta
+	out["usage_ts"] = usageTS
+	out["config_ts"] = configTS
+	out["skew_seconds"] = skew
+	out["tolerance_bytes"] = tolerance
+	out["within_tolerance"] = math.Abs(delta) <= tolerance
 	if telemetry != 0 {
 		out["pct"] = delta / telemetry * 100
 	}
@@ -653,4 +1173,164 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
+}
+
+// cudyConfigResponse is the dashboard-facing quota configuration. Redis values
+// win; otherwise the router's own total limit/allowance is used.
+type cudyConfigResponse struct {
+	PlanCapGB    float64 `json:"plan_cap_gb"`
+	ResetDay     int     `json:"reset_day"`
+	PlanCapBytes int64   `json:"plan_cap_bytes"`
+	Source       string  `json:"source"`
+	Configured   bool    `json:"configured"`
+}
+
+func cudyUsageConfigSnapshot() map[string]interface{} {
+	cudyMu.RLock()
+	defer cudyMu.RUnlock()
+	return cudyAreas["usage_config"]
+}
+
+func parsePositiveFloat(s string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseResetDay(v interface{}) (int, bool) {
+	var s string
+	switch n := v.(type) {
+	case string:
+		s = n
+	case float64:
+		s = strconv.FormatFloat(n, 'f', -1, 64)
+	case int:
+		s = strconv.Itoa(n)
+	case int64:
+		s = strconv.FormatInt(n, 10)
+	default:
+		return 0, false
+	}
+	day, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || day < 1 || day > 31 {
+		return 0, false
+	}
+	return day, true
+}
+
+func loadCudyConfig(ctx context.Context, store redisHashStore, usageConfig map[string]interface{}) cudyConfigResponse {
+	resp := cudyConfigResponse{ResetDay: 1, Source: "default"}
+	redisCap := false
+	redisDay := false
+	if store != nil {
+		if vals, err := store.HGetAll(ctx, cudyConfigKey).Result(); err == nil {
+			if gb, ok := parsePositiveFloat(vals["plan_cap_gb"]); ok {
+				resp.PlanCapGB = gb
+				resp.Source = "redis"
+				resp.Configured = true
+				redisCap = true
+			}
+			if day, ok := parseResetDay(vals["reset_day"]); ok {
+				resp.ResetDay = day
+				redisDay = true
+				if resp.Source == "default" {
+					resp.Source = "redis"
+				}
+			}
+		}
+	}
+	if !redisCap {
+		// Router-configured total limit, then total allowance.
+		for _, key := range []string{"total_limit_bytes", "total_allowance_bytes"} {
+			if bytes, ok := usageConfig[key].(float64); ok && bytes > 0 {
+				resp.PlanCapGB = bytes / float64(1<<30)
+				resp.PlanCapBytes = int64(bytes)
+				resp.Source = "router"
+				resp.Configured = true
+				break
+			}
+		}
+	}
+	if !redisDay {
+		if day, ok := parseResetDay(usageConfig["start_date"]); ok {
+			resp.ResetDay = day
+			if resp.Source == "default" {
+				resp.Source = "router"
+			}
+		}
+	}
+	if resp.PlanCapBytes == 0 && resp.PlanCapGB > 0 {
+		resp.PlanCapBytes = int64(resp.PlanCapGB * float64(1<<30))
+	}
+	return resp
+}
+
+func handleCudyConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		cfg := loadCudyConfig(ctx, cudyHashStore(), cudyUsageConfigSnapshot())
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(cfg)
+	case http.MethodPut:
+		handlePutCudyConfig(w, r)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func handlePutCudyConfig(w http.ResponseWriter, r *http.Request) {
+	store := cudyHashStore()
+	if store == nil {
+		http.Error(w, "config storage is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var body struct {
+		PlanCapGB *float64 `json:"plan_cap_gb"`
+		ResetDay  *int     `json:"reset_day"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if body.PlanCapGB == nil && body.ResetDay == nil {
+		http.Error(w, "no fields to update", http.StatusBadRequest)
+		return
+	}
+	if body.PlanCapGB != nil {
+		gb := *body.PlanCapGB
+		if gb < 0 || math.IsNaN(gb) || math.IsInf(gb, 0) || gb > 1e6 {
+			http.Error(w, "plan_cap_gb out of range", http.StatusBadRequest)
+			return
+		}
+	}
+	if body.ResetDay != nil && (*body.ResetDay < 1 || *body.ResetDay > 31) {
+		http.Error(w, "reset_day out of range", http.StatusBadRequest)
+		return
+	}
+	values := make([]interface{}, 0, 4)
+	if body.PlanCapGB != nil {
+		// Zero clears the override so the router default applies again.
+		value := ""
+		if *body.PlanCapGB > 0 {
+			value = strconv.FormatFloat(*body.PlanCapGB, 'f', -1, 64)
+		}
+		values = append(values, "plan_cap_gb", value)
+	}
+	if body.ResetDay != nil {
+		values = append(values, "reset_day", strconv.Itoa(*body.ResetDay))
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := store.HSet(ctx, cudyConfigKey, values...).Result(); err != nil {
+		log.Printf("cudy config save failed: %v", err)
+		http.Error(w, "config storage is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	cfg := loadCudyConfig(ctx, cudyHashStore(), cudyUsageConfigSnapshot())
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(cfg)
 }

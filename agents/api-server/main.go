@@ -49,13 +49,15 @@ var (
 	cudyAreas = make(map[string]map[string]interface{})
 )
 
-// cudyStateAreas limits what the API forwards to the dashboard. arp and routes
-// are intentionally excluded: they are large and the UI does not need them.
+// cudyStateAreas limits what the API forwards to the dashboard. ARP and the
+// routing table are included so static-IP devices and failover state are
+// visible without a separate endpoint.
 var cudyStateAreas = map[string]bool{
 	"cellular": true, "usage": true, "usage_config": true,
 	"interfaces": true, "clients": true,
 	"mesh": true, "mesh_nodes": true,
 	"wan": true, "lan": true, "wireless": true, "system": true,
+	"arp": true, "routes": true,
 }
 
 // cudySensitiveFields are never exposed over /api/state or SSE.
@@ -125,6 +127,15 @@ func main() {
 		historyCache = redis.NewClient(&redis.Options{Addr: addr, Username: os.Getenv("REDIS_USERNAME"), Password: os.Getenv("REDIS_PASSWORD"), Protocol: 2, DialTimeout: 300 * time.Millisecond, ReadTimeout: 300 * time.Millisecond, WriteTimeout: 300 * time.Millisecond, PoolTimeout: 300 * time.Millisecond, MaxRetries: -1, PoolSize: 4, ContextTimeoutEnabled: true, DisableIdentity: true})
 		defer historyCache.Close()
 	}
+	// Hydrate the durable Cudy state (cell/IP/reconnect timers, client history)
+	// before serving so a restart does not reset link timers or client joins.
+	if historyCache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		hydrateCudyState(ctx, historyCache)
+		hydrateCudyClientHistory(ctx, historyCache)
+		cancel()
+	}
+	go cudyPendingLeavesLoop()
 	// Connect to MQTT purely to listen for live data
 	opts := mqtt.NewClientOptions().AddBroker(mqttBroker).SetClientID(env("MQTT_CLIENT_ID", "pi-mix-api"))
 	opts.SetConnectRetry(true).SetConnectTimeout(5 * time.Second).SetConnectRetryInterval(3 * time.Second)
@@ -165,6 +176,7 @@ func main() {
 	http.HandleFunc("/api/cudy/events", handleCudyEvents)
 	http.HandleFunc("/api/cudy/clients/history", handleCudyClientsHistory)
 	http.HandleFunc("/api/cudy/usage", handleCudyUsage)
+	http.HandleFunc("/api/cudy/config", handleCudyConfig)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	http.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if !liveClient.IsConnected() {
@@ -260,6 +272,7 @@ func handleCudyState(topic string, payload []byte) {
 	if area == "clients" {
 		if sample, ok := clientSampleFromState(body); ok {
 			cudyClientRing.add(sample)
+			persistCudyClientSample(sample)
 		}
 	}
 	deriveCudyEvents(area, body)
@@ -496,9 +509,16 @@ func parseAggMembersMode(items []redis.Z, mode string) []point {
 			continue
 		}
 		val := a.S / float64(a.C)
+		ts := int64(z.Score)
 		switch mode {
 		case "last":
 			val = a.L
+			// A bucket's score is its start boundary. "last" returns the
+			// newest sample, so use that sample's exact timestamp when the
+			// ingestor recorded one (lt); otherwise fall back to the bucket.
+			if a.Lt > 0 {
+				ts = a.Lt
+			}
 		case "max":
 			val = a.Mx
 		case "min":
@@ -507,8 +527,9 @@ func parseAggMembersMode(items []redis.Z, mode string) []point {
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			continue
 		}
-		pts = append(pts, point{ts: int64(z.Score), val: val})
+		pts = append(pts, point{ts: ts, val: val})
 	}
+	sort.SliceStable(pts, func(i, j int) bool { return pts[i].ts < pts[j].ts })
 	return pts
 }
 
@@ -760,7 +781,7 @@ func handlePostMessage(w http.ResponseWriter, r *http.Request) {
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Accept, Content-Type")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,17 +44,23 @@ func TestHandleCudyStateFiltersSensitiveFields(t *testing.T) {
 	}
 }
 
-func TestHandleCudyStateRejectsUnlistedAreas(t *testing.T) {
+func TestHandleCudyStateAreaAllowlist(t *testing.T) {
 	resetCudyState()
 	defer resetCudyState()
 
-	for _, topic := range []string{"cudy/state/arp", "cudy/state/routes", "cudy/state/nope", "cudy/state/"} {
-		handleCudyState(topic, []byte(`{"entries":[]}`))
-	}
+	// ARP and the routing table are scraped and now exposed downstream.
+	handleCudyState("cudy/state/arp", []byte(`{"entries":[]}`))
+	handleCudyState("cudy/state/routes", []byte(`{"entries":[]}`))
+	// Unknown or malformed areas are still rejected.
+	handleCudyState("cudy/state/nope", []byte(`{"entries":[]}`))
+	handleCudyState("cudy/state/", []byte(`{"entries":[]}`))
+
 	cudyMu.RLock()
+	_, arp := cudyAreas["arp"]
+	_, routes := cudyAreas["routes"]
 	n := len(cudyAreas)
 	cudyMu.RUnlock()
-	if n != 0 {
+	if !arp || !routes || n != 2 {
 		t.Fatalf("unexpected areas cached: %v", cudyAreas)
 	}
 }
@@ -107,7 +114,44 @@ func resetCudyEvents() {
 	cudyEventDedup.mu.Lock()
 	cudyEventDedup.last = make(map[string]int64)
 	cudyEventDedup.mu.Unlock()
+	cudyMetaMu.Lock()
+	cudyMeta = cudyStateMeta{}
+	cudyMetaMu.Unlock()
 	resetCudyDerived()
+	resetCudyPendingLeaves()
+}
+
+type fakeHashStore struct {
+	vals map[string]map[string]string
+	fail bool
+}
+
+func newFakeHashStore() *fakeHashStore {
+	return &fakeHashStore{vals: make(map[string]map[string]string)}
+}
+
+func (f *fakeHashStore) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
+	if f.fail {
+		return redis.NewMapStringStringResult(nil, fmt.Errorf("redis denied"))
+	}
+	vals := f.vals[key]
+	if vals == nil {
+		vals = map[string]string{}
+	}
+	return redis.NewMapStringStringResult(vals, nil)
+}
+
+func (f *fakeHashStore) HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd {
+	if f.fail {
+		return redis.NewIntResult(0, fmt.Errorf("redis denied"))
+	}
+	if f.vals[key] == nil {
+		f.vals[key] = make(map[string]string)
+	}
+	for i := 0; i+1 < len(values); i += 2 {
+		f.vals[key][fmt.Sprint(values[i])] = fmt.Sprint(values[i+1])
+	}
+	return redis.NewIntResult(int64(len(values)/2), nil)
 }
 
 func eventKinds(events []cudyEvent) []string {
@@ -226,8 +270,99 @@ func TestDeriveClientJoinLeave(t *testing.T) {
 		},
 	})
 	events := cudyEventRing.since(0, "", 0)
-	if !hasKind(events, "client_join") || !hasKind(events, "client_leave") {
-		t.Fatalf("expected join and leave, got %v", eventKinds(events))
+	if !hasKind(events, "client_join") || hasKind(events, "client_leave") {
+		t.Fatalf("expected an immediate join and a debounced leave, got %v", eventKinds(events))
+	}
+	if pendingClientLeaveCount() != 1 {
+		t.Fatalf("expected one pending leave, got %d", pendingClientLeaveCount())
+	}
+
+	// After the debounce window the leave is persisted with its identity.
+	if n := flushPendingLeaves(time.Now().Unix() + cudyClientLeaveDelay); n != 1 {
+		t.Fatalf("expected one flushed leave, got %d", n)
+	}
+	events = cudyEventRing.since(0, "", 0)
+	leaves := 0
+	for _, ev := range events {
+		if ev.kind() == "client_leave" {
+			leaves++
+			if ev["mac"] != "bb" || ev["hostname"] != "two" {
+				t.Fatalf("leave lost identity: %v", ev)
+			}
+		}
+	}
+	if leaves != 1 {
+		t.Fatalf("expected one leave, got %v", eventKinds(events))
+	}
+}
+
+func TestClientLeaveDebounceCancelledByRejoin(t *testing.T) {
+	resetCudyEvents()
+	defer resetCudyEvents()
+
+	deriveCudyEvents("clients", map[string]interface{}{
+		"clients": []interface{}{
+			map[string]interface{}{"mac": "aa", "hostname": "one"},
+			map[string]interface{}{"mac": "bb", "hostname": "two"},
+		},
+	})
+	// Client roams away, then re-appears before the debounce elapses.
+	deriveCudyEvents("clients", map[string]interface{}{
+		"clients": []interface{}{map[string]interface{}{"mac": "aa", "hostname": "one"}},
+	})
+	if pendingClientLeaveCount() != 1 {
+		t.Fatalf("leave was not queued")
+	}
+	deriveCudyEvents("clients", map[string]interface{}{
+		"clients": []interface{}{
+			map[string]interface{}{"mac": "aa", "hostname": "one"},
+			map[string]interface{}{"mac": "bb", "hostname": "two"},
+		},
+	})
+	if pendingClientLeaveCount() != 0 {
+		t.Fatalf("rejoin did not cancel the pending leave")
+	}
+	flushPendingLeaves(time.Now().Unix() + cudyClientLeaveDelay)
+	if hasKind(cudyEventRing.since(0, "", 0), "client_leave") {
+		t.Fatalf("cancelled leave was still emitted: %v", eventKinds(cudyEventRing.since(0, "", 0)))
+	}
+}
+
+func TestPrivateMACTagging(t *testing.T) {
+	for _, mac := range []string{"DA:11:22:33:44:55", "d2:11:22:33:44:55", "02:00:00:00:00:01"} {
+		if !isPrivateMAC(mac) {
+			t.Fatalf("%s should be locally administered", mac)
+		}
+	}
+	for _, mac := range []string{"D8:C4:97:F3:D3:CB", "2C:81:58:FF:D2:C2", ""} {
+		if isPrivateMAC(mac) {
+			t.Fatalf("%s should be a globally administered MAC", mac)
+		}
+	}
+	if got := clientDisplayName("", "DA:11:22:33:44:55"); got != "Private MAC" {
+		t.Fatalf("display name = %q, want Private MAC", got)
+	}
+	if got := clientDisplayName("phone", "DA:11:22:33:44:55"); got != "phone" {
+		t.Fatalf("display name = %q, want phone", got)
+	}
+
+	resetCudyEvents()
+	defer resetCudyEvents()
+	deriveCudyEvents("clients", map[string]interface{}{
+		"clients": []interface{}{map[string]interface{}{"mac": "aa", "hostname": "one"}},
+	})
+	deriveCudyEvents("clients", map[string]interface{}{
+		"clients": []interface{}{
+			map[string]interface{}{"mac": "aa", "hostname": "one"},
+			map[string]interface{}{"mac": "DA:11:22:33:44:55"},
+		},
+	})
+	events := cudyEventRing.since(0, "", 0)
+	if len(events) != 1 || events[0].kind() != "client_join" {
+		t.Fatalf("unexpected events: %v", eventKinds(events))
+	}
+	if events[0]["hostname"] != "Private MAC" {
+		t.Fatalf("randomized MAC not labelled: %v", events[0])
 	}
 }
 
@@ -423,6 +558,141 @@ func TestParseAggMembersMode(t *testing.T) {
 		if len(pts) != 1 || pts[0].val != want {
 			t.Fatalf("%s: got %+v, want %v", mode, pts, want)
 		}
+		// "last" carries the newest sample's exact timestamp; bucket modes
+		// keep the bucket boundary score.
+		wantTS := int64(150)
+		if mode == "last" {
+			wantTS = 200
+		}
+		if pts[0].ts != wantTS {
+			t.Fatalf("%s: ts = %d, want %d", mode, pts[0].ts, wantTS)
+		}
+	}
+}
+
+func TestCudyBurnDeltaAcrossResets(t *testing.T) {
+	// 100 -> 150 (50), reset to 20 (+20), 20 -> 70 (50): 120 total.
+	points := []point{{ts: 1, val: 100}, {ts: 2, val: 150}, {ts: 3, val: 20}, {ts: 4, val: 70}}
+	total, reset := cudyBurnDelta(points)
+	if total != 120 || !reset {
+		t.Fatalf("delta = %v reset=%v, want 120 true", total, reset)
+	}
+
+	total, reset = cudyBurnDelta([]point{{ts: 1, val: 10}, {ts: 2, val: 15}, {ts: 3, val: 30}})
+	if total != 20 || reset {
+		t.Fatalf("delta = %v reset=%v, want 20 false", total, reset)
+	}
+
+	if total, reset := cudyBurnDelta([]point{{ts: 1, val: 10}}); total != 0 || reset {
+		t.Fatalf("single point must not project: %v %v", total, reset)
+	}
+}
+
+func TestCudyConfigGetFallsBackToRouter(t *testing.T) {
+	resetCudyState()
+	defer resetCudyState()
+	cudyStoreOverride = nil
+	defer func() { cudyStoreOverride = nil }()
+
+	handleCudyState("cudy/state/usage_config", []byte(`{"ts":1700000000,"total_limit_bytes":21474836480,"start_date":"15"}`))
+	rec := httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("GET", "/api/cudy/config", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var cfg cudyConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Configured || cfg.Source != "router" || cfg.PlanCapGB != 20 {
+		t.Fatalf("unexpected router fallback: %+v", cfg)
+	}
+	if cfg.PlanCapBytes != 21474836480 || cfg.ResetDay != 15 {
+		t.Fatalf("unexpected router bytes/reset day: %+v", cfg)
+	}
+}
+
+func TestCudyConfigPutAndGet(t *testing.T) {
+	resetCudyState()
+	defer resetCudyState()
+	store := newFakeHashStore()
+	cudyStoreOverride = store
+	defer func() { cudyStoreOverride = nil }()
+
+	body := `{"plan_cap_gb":50,"reset_day":7}`
+	rec := httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatalf("PUT status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var cfg cudyConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Source != "redis" || cfg.PlanCapGB != 50 || cfg.ResetDay != 7 {
+		t.Fatalf("unexpected saved config: %+v", cfg)
+	}
+	if store.vals[cudyConfigKey]["plan_cap_gb"] != "50" || store.vals[cudyConfigKey]["reset_day"] != "7" {
+		t.Fatalf("config not persisted: %v", store.vals[cudyConfigKey])
+	}
+
+	// Redis values win over a different router config.
+	handleCudyState("cudy/state/usage_config", []byte(`{"ts":1700000000,"total_limit_bytes":10737418240,"start_date":"1"}`))
+	rec = httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("GET", "/api/cudy/config", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PlanCapGB != 50 || cfg.ResetDay != 7 || cfg.Source != "redis" {
+		t.Fatalf("redis override not used: %+v", cfg)
+	}
+
+	// Zero clears the cap override and falls back to the router again.
+	rec = httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"plan_cap_gb":0}`)))
+	if rec.Code != 200 {
+		t.Fatalf("clear status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Source != "router" || cfg.PlanCapGB != 10 {
+		t.Fatalf("clear did not fall back: %+v", cfg)
+	}
+}
+
+func TestCudyConfigPutRejectsInvalid(t *testing.T) {
+	store := newFakeHashStore()
+	cudyStoreOverride = store
+	defer func() { cudyStoreOverride = nil }()
+
+	cases := []string{
+		`{"plan_cap_gb":-1}`,
+		`{"plan_cap_gb":2000000}`,
+		`{"reset_day":0}`,
+		`{"reset_day":32}`,
+		`{}`,
+		`not json`,
+	}
+	for _, body := range cases {
+		rec := httptest.NewRecorder()
+		handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(body)))
+		if rec.Code != 400 {
+			t.Fatalf("%s: status = %d, want 400", body, rec.Code)
+		}
+	}
+}
+
+func TestCudyConfigPutUnavailableWithoutStore(t *testing.T) {
+	cudyStoreOverride = nil
+	old := historyCache
+	historyCache = nil
+	defer func() { historyCache = old }()
+
+	rec := httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"plan_cap_gb":5}`)))
+	if rec.Code != 503 {
+		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 }
 

@@ -63,6 +63,8 @@ var (
 		"session_traffic_bytes", "current_bytes", "monthly_bytes", "total_bytes",
 		"wn001_rx_bytes", "wn001_tx_bytes", "wn001_rx_pkts", "wn001_tx_pkts",
 		"1_rx_bytes", "1_tx_bytes", "1_rx_pkts", "1_tx_pkts",
+		"wlan24_rx_bytes", "wlan24_tx_bytes", "wlan24_rx_pkts", "wlan24_tx_pkts",
+		"wlan5_rx_bytes", "wlan5_tx_bytes", "wlan5_rx_pkts", "wlan5_tx_pkts",
 		"lan_rx_bytes", "lan_tx_bytes", "lan_rx_pkts", "lan_tx_pkts",
 		"cellular_rx_bytes", "cellular_tx_bytes", "cellular_rx_pkts", "cellular_tx_pkts",
 		"clients_count",
