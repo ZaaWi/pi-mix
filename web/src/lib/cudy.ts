@@ -108,8 +108,9 @@ export interface DecodedCell {
 export const decodeCellId = (cellId?: string, cellIdNum?: number): DecodedCell | null => {
   let value = cellIdNum;
   if ((value === undefined || value === null || !Number.isFinite(value)) && cellId) {
-    const raw = cellId.trim();
-    value = /[a-f]/i.test(raw) ? parseInt(raw, 16) : parseInt(raw, 10);
+    // Cudy always renders the E-UTRAN Cell Identifier in hexadecimal, even
+    // when every digit happens to be 0-9, so never guess base 10.
+    value = parseInt(cellId.trim(), 16);
   }
   if (value === undefined || value === null || !Number.isFinite(value) || value <= 0) return null;
   return { enb: Math.floor(value / 256), sector: value % 256 };
@@ -160,6 +161,25 @@ export const correlation = (xs: number[], ys: number[]): number | null => {
   }
   if (dx === 0 || dy === 0) return null;
   return num / Math.sqrt(dx * dy);
+};
+
+/** Ordinary least-squares slope for y = a + b·x (returns b). */
+export const linearSlope = (xs: number[], ys: number[]): number | null => {
+  const n = Math.min(xs.length, ys.length);
+  if (n < 2) return null;
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i += 1) {
+    sx += xs[i];
+    sy += ys[i];
+    sxx += xs[i] * xs[i];
+    sxy += xs[i] * ys[i];
+  }
+  const denom = n * sxx - sx * sx;
+  if (denom === 0) return null;
+  return (n * sxy - sx * sy) / denom;
 };
 
 export const readNumber = (value: unknown): number | null => {

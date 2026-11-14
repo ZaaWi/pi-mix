@@ -276,6 +276,7 @@ func handleCudyState(topic string, payload []byte) {
 		}
 	}
 	deriveCudyEvents(area, body)
+	evaluateCudyAlerts(area, body)
 	broadcast(map[string]interface{}{
 		"sensor": "cudy",
 		"data":   map[string]interface{}{"area": area, "state": body},

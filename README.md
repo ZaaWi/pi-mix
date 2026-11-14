@@ -43,8 +43,20 @@ The Cudy LT18 4G router is read-only scraped by the `cudy-collector` (separate r
 
 - Series follow the collector's contract: `rssi, rsrp, rsrq, sinr, band, ul_bandwidth, dl_bandwidth, connected`, traffic counters per interface and `clients_count`.
 - The broker ACL grants `cudy` a write-only `cudy/#` (collector) and `pi-mix` read access to `cudy/#` (ingestor). The `cudy` MQTT user's password lives in the `mosquitto-auth` SealedSecret — reseal it after adding the user.
-- Counters (byte/packet totals) are stored and rolled up as-is; the `last`/`last_ts` aggregation fields carry the latest counter value. Rate conversion is a future dashboard-side concern.
-- Live SSE/dashboard panels for the router are not part of the ingestor; the API history path serves the series. Dashboard UI is a follow-up.
+- Counters (byte/packet totals) are stored and rolled up as-is; the `last`/`last_ts` aggregation fields carry the latest counter value. Rate conversion is a dashboard-side concern.
+- The dashboard consumes the retained `cudy/state/*` snapshots plus `/api/cudy/{events,usage,config,clients/history}` for timelines, quota and per-client history.
+
+### Cudy alerts
+
+The API evaluates four health rules on every Cudy state update: band/CA degradation (5 minutes), sustained client throughput above 30 Mbps (3 minutes), quota crossing 80%/95% once per billing cycle, and three or more reconnects within an hour. Alerts are delivered through a `signal-cli-rest-api` instance when these environment variables are set; with `SIGNAL_API_URL` unset the evaluator still runs and delivery is a no-op.
+
+| Variable | Purpose |
+| --- | --- |
+| `SIGNAL_API_URL` | Base URL of `signal-cli-rest-api`, e.g. `http://signal-cli:8080` |
+| `SIGNAL_SENDER` | Registered Signal sender number |
+| `SIGNAL_RECIPIENTS` | Comma-separated recipient numbers |
+
+Cooldowns are stored in the `pi-mix:cudy:alert_cooldowns` Redis ZSET and fall back to an in-memory map when Redis is unavailable or denies the ZSET commands.
 
 ## Verification and backups
 

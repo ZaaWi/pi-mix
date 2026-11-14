@@ -946,6 +946,23 @@ h1, h2, h3, h4 {
   padding-top: 2px;
 }
 
+.usage-drift-warn {
+  color: #fbbf24;
+}
+
+.correlation-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.correlation-toggle input {
+  accent-color: #38bdf8;
+}
+
 .correlation-stats {
   display: flex;
   align-items: center;

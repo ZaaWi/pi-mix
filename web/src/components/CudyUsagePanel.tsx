@@ -1,32 +1,124 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Database } from 'lucide-react';
-import { CudyUsage, CudyUsageConfig, CudyUsageSummary } from '../types';
+import { CudyCellular, CudyConfig, CudyUsage, CudyUsageConfig, CudyUsageSummary } from '../types';
 import { cycleStartTs, fmtBytes, fmtDuration, GB, readNumber } from '../lib/cudy';
 
 interface CudyUsagePanelProps {
   usage?: CudyUsage;
   config?: CudyUsageConfig;
+  cellular?: CudyCellular;
 }
 
 const CAP_STORAGE_KEY = 'pi-mix.cudy.planCapGb';
+const RESET_STORAGE_KEY = 'pi-mix.cudy.resetDay';
 
-const readStoredCap = (): string => {
+const readStored = (key: string): string => {
   try {
-    return window.localStorage.getItem(CAP_STORAGE_KEY) || '';
+    return window.localStorage.getItem(key) || '';
   } catch {
     return '';
   }
 };
 
-export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config }) => {
+const writeStored = (key: string, value: string) => {
+  try {
+    if (value.trim() === '') window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch {
+    /* localStorage may be unavailable in private mode */
+  }
+};
+
+export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config, cellular }) => {
   const [summary, setSummary] = useState<CudyUsageSummary>({});
-  const [capInput, setCapInput] = useState<string>(readStoredCap);
+  const [serverConfig, setServerConfig] = useState<CudyConfig>({});
+  const [capInput, setCapInput] = useState<string>(() => readStored(CAP_STORAGE_KEY));
+  const [resetInput, setResetInput] = useState<string>(() => readStored(RESET_STORAGE_KEY));
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [error, setError] = useState('');
+  const [configError, setConfigError] = useState('');
+
+  const putConfig = useCallback(async (body: { plan_cap_gb?: number; reset_day?: number }) => {
+    const res = await fetch('/api/cudy/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(res.status === 503 ? 'Config storage is unavailable' : 'Config save failed');
+    const cfg: CudyConfig = await res.json();
+    setServerConfig(cfg);
+    setConfigError('');
+    return cfg;
+  }, []);
+
+  // Load the durable quota config. A browser-local cap from the old UI is
+  // migrated to Redis on first load when the backend has no override.
+  useEffect(() => {
+    const controller = new AbortController();
+    const load = async () => {
+      try {
+        const res = await fetch('/api/cudy/config', { signal: controller.signal });
+        if (!res.ok) throw new Error(res.status === 503 ? 'Config storage is unavailable' : 'Config request failed');
+        const cfg: CudyConfig = await res.json();
+        if (controller.signal.aborted) return;
+        setServerConfig(cfg);
+        if (typeof cfg.plan_cap_gb === 'number' && cfg.plan_cap_gb > 0) {
+          setCapInput(String(cfg.plan_cap_gb));
+        } else {
+          const stored = readStored(CAP_STORAGE_KEY);
+          if (stored.trim() !== '') setCapInput(stored);
+        }
+        if (typeof cfg.reset_day === 'number' && cfg.reset_day >= 1) {
+          setResetInput(String(cfg.reset_day));
+        } else {
+          const stored = readStored(RESET_STORAGE_KEY);
+          if (stored.trim() !== '') setResetInput(stored);
+        }
+        setConfigError('');
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setConfigError(err instanceof Error ? err.message : 'Config request failed');
+        }
+      } finally {
+        if (!controller.signal.aborted) setConfigLoaded(true);
+      }
+    };
+    load();
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!configLoaded || configError) return;
+    const gb = Number(capInput);
+    if (!Number.isFinite(gb) || gb <= 0) return;
+    if (serverConfig.plan_cap_gb === gb) return;
+    const timer = setTimeout(() => {
+      putConfig({ plan_cap_gb: gb }).catch((err) => {
+        setConfigError(err instanceof Error ? err.message : 'Config save failed');
+      });
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [capInput, configLoaded, configError, serverConfig.plan_cap_gb, putConfig]);
+
+  useEffect(() => {
+    if (!configLoaded || configError) return;
+    const day = Number(resetInput);
+    if (!Number.isInteger(day) || day < 1 || day > 31) return;
+    if (serverConfig.reset_day === day) return;
+    const timer = setTimeout(() => {
+      putConfig({ reset_day: day }).catch((err) => {
+        setConfigError(err instanceof Error ? err.message : 'Config save failed');
+      });
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [resetInput, configLoaded, configError, serverConfig.reset_day, putConfig]);
 
   const startDay = useMemo(() => {
+    const configured = serverConfig.reset_day;
+    if (typeof configured === 'number' && configured >= 1 && configured <= 31) return configured;
     const value = readNumber(config?.start_date);
     return value && value >= 1 && value <= 31 ? value : 1;
-  }, [config?.start_date]);
+  }, [serverConfig.reset_day, config?.start_date]);
   const cycleStart = useMemo(() => cycleStartTs(startDay), [startDay]);
 
   useEffect(() => {
@@ -56,30 +148,35 @@ export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config })
 
   const saveCap = (value: string) => {
     setCapInput(value);
-    try {
-      if (value.trim() === '') window.localStorage.removeItem(CAP_STORAGE_KEY);
-      else window.localStorage.setItem(CAP_STORAGE_KEY, value);
-    } catch {
-      /* localStorage may be unavailable in private mode */
-    }
+    writeStored(CAP_STORAGE_KEY, value);
+  };
+
+  const saveReset = (value: string) => {
+    setResetInput(value);
+    writeStored(RESET_STORAGE_KEY, value);
   };
 
   const capGb = Number(capInput);
-  const capBytes = Number.isFinite(capGb) && capGb > 0 ? capGb * GB : 0;
+  const typedCapBytes = Number.isFinite(capGb) && capGb > 0 ? capGb * GB : 0;
+  // The config API already falls back to the router's own limit/allowance.
+  const routerCapBytes = readNumber(config?.total_limit_bytes) ?? readNumber(config?.total_allowance_bytes) ?? 0;
+  const capBytes = typedCapBytes > 0 ? typedCapBytes : routerCapBytes;
   const cycle = summary.cycle;
   const burn = summary.burn;
   const drift = summary.drift;
 
   const currentTotal = readNumber(usage?.total_bytes) ?? 0;
-  const sessionBytes = readNumber(usage?.current_bytes) ?? 0;
-  const cycleBytes = cycle?.available ? Math.max(0, cycle.delta_bytes ?? 0) : 0;
-  const pct = capBytes > 0 ? (cycleBytes / capBytes) * 100 : 0;
+  const monthlyBytes = readNumber(usage?.monthly_bytes) ?? 0;
+  const sessionBytes = readNumber(cellular?.session_traffic_bytes) ?? readNumber(usage?.current_bytes) ?? 0;
+  const cycleBytes = cycle?.available ? cycle.delta_bytes ?? 0 : 0;
+  const usageBytes = cycle?.available ? cycleBytes : monthlyBytes;
+  const pct = capBytes > 0 ? (usageBytes / capBytes) * 100 : 0;
   const cycleIncomplete = !!cycle?.available && !!cycle?.start_ts && cycle.start_ts > cycleStart + 3600;
   const perDay = burn?.bytes_per_day ?? 0;
   const projected30d = burn?.projected_30d_bytes ?? 0;
 
   const alert = pct >= 100 ? 100 : pct >= 90 ? 90 : pct >= 80 ? 80 : 0;
-  const remaining = capBytes > 0 ? capBytes - cycleBytes : 0;
+  const remaining = capBytes > 0 ? capBytes - usageBytes : 0;
   const daysToCap = capBytes > 0 && perDay > 0 ? remaining / perDay : null;
 
   const monthlyLimitBytes = readNumber(config?.monthly_limit_bytes) ?? readNumber(config?.monthly_limit) ?? 0;
@@ -115,7 +212,12 @@ export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config })
         <div className="usage-item">
           <span className="usage-label">Since modem connection</span>
           <span className="usage-value">{fmtBytes(sessionBytes)}</span>
-          <span className="usage-hint">router “current/monthly” counter (not calendar-scoped)</span>
+          <span className="usage-hint">cellular upload + download since the PDP connection was established</span>
+        </div>
+        <div className="usage-item">
+          <span className="usage-label">Router monthly counter</span>
+          <span className="usage-value">{fmtBytes(monthlyBytes)}</span>
+          <span className="usage-hint">“Monthly Traffic” on the router statistics page</span>
         </div>
         <div className="usage-item">
           <span className="usage-label">Router total</span>
@@ -165,7 +267,23 @@ export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config })
           />
           GB
         </label>
-        <span className="cudy-muted">stored in this browser only · router has no enforced quota</span>
+        <label className="plan-cap-label" htmlFor="reset-day-input">
+          Cycle start day
+          <input
+            id="reset-day-input"
+            type="number"
+            min="1"
+            max="31"
+            step="1"
+            inputMode="numeric"
+            placeholder="1"
+            value={resetInput}
+            onChange={(event) => saveReset(event.target.value)}
+          />
+        </label>
+        <span className="cudy-muted">
+          saved to the API (Redis){serverConfig.source ? ` · source ${serverConfig.source}` : ''} · localStorage fallback
+        </span>
       </div>
 
       {capBytes > 0 && (
@@ -178,7 +296,7 @@ export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config })
           </div>
           <div className="cap-progress-meta">
             <span>
-              {fmtBytes(cycleBytes)} of {fmtBytes(capBytes)} ({pct.toFixed(1)}%)
+              {fmtBytes(usageBytes)} of {fmtBytes(capBytes)} ({pct.toFixed(1)}%)
             </span>
             <span>
               {daysToCap === null
@@ -192,15 +310,19 @@ export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config })
       )}
 
       {drift?.available && (
-        <div className="usage-drift">
+        <div className={`usage-drift${drift.within_tolerance === false ? ' usage-drift-warn' : ''}`}>
           <span className="cudy-muted">
-            Counter drift: router total {fmtBytes(drift.router_total_bytes)} vs telemetry {fmtBytes(drift.telemetry_total_bytes)}
+            {drift.within_tolerance === false
+              ? 'Counter drift exceeds poll/rounding tolerance'
+              : 'Counter drift within poll/rounding tolerance'}
+            : router total {fmtBytes(drift.router_total_bytes)} vs telemetry {fmtBytes(drift.telemetry_total_bytes)}
             {' '}({drift.pct !== undefined ? `${drift.pct.toFixed(2)}%` : '--'})
+            {drift.skew_seconds !== undefined ? ` · ${drift.skew_seconds}s poll skew` : ''}
           </span>
         </div>
       )}
 
-      {error && <div className="cudy-empty">{error}</div>}
+      {(error || configError) && <div className="cudy-empty">{error || configError}</div>}
     </section>
   );
 };

@@ -25,6 +25,9 @@ export interface CudyCellular {
   public_ip?: string;
   ip_address?: string;
   mode?: string;
+  sim?: string;
+  mccmnc?: string;
+  modem_version?: string;
   mcc?: string;
   mnc?: string;
   cell_id?: string;
@@ -42,10 +45,22 @@ export interface CudyCellular {
   scc_list?: string[];
   scc_count?: number;
   ca_count?: number;
+  ca_active?: boolean;
   connected_seconds?: number | null;
   session_traffic_bytes?: number;
+  session_rx_bytes?: number;
+  session_tx_bytes?: number;
   upload_bytes?: number;
   download_bytes?: number;
+}
+
+/** Dashboard-facing quota configuration from GET/PUT /api/cudy/config. */
+export interface CudyConfig {
+  plan_cap_gb?: number;
+  reset_day?: number;
+  plan_cap_bytes?: number;
+  source?: string;
+  configured?: boolean;
 }
 
 export interface CudyUsage {
@@ -122,6 +137,27 @@ export interface CudyDriftSummary {
   telemetry_total_bytes?: number;
   delta_bytes?: number;
   pct?: number;
+  within_tolerance?: boolean;
+  usage_ts?: number;
+  config_ts?: number;
+  skew_seconds?: number;
+  tolerance_bytes?: number;
+}
+
+/** Server-side link timers over the full 90-day event ZSET. */
+export interface CudyEventSummary {
+  reconnects_24h?: number;
+  reconnects_7d?: number;
+  reconnects_30d?: number;
+  last_reconnect_ts?: number;
+  cell_since_ts?: number;
+  ip_since_ts?: number;
+  last_reboot_ts?: number;
+}
+
+export interface CudyEventsResponse {
+  events?: CudyEvent[];
+  summary?: CudyEventSummary;
 }
 
 export interface CudyUsageSummary {
@@ -135,6 +171,11 @@ export interface CudyUsageSummary {
 }
 
 export interface CudyInterfaceStats {
+  /** Collector-provided display metadata (canonical WLAN keys). */
+  name?: string;
+  label?: string;
+  section?: string;
+  idx?: number;
   txbytes?: number;
   rxbytes?: number;
   txpkts?: number;
@@ -143,6 +184,34 @@ export interface CudyInterfaceStats {
   txdrop?: number;
   rxerrs?: number;
   rxdrop?: number;
+}
+
+export interface CudyRadioInfo {
+  iface?: string;
+  ssid?: string | null;
+  channel?: string | null;
+}
+
+export interface CudyWireless {
+  wlan24?: CudyRadioInfo;
+  wlan5?: CudyRadioInfo;
+  radios?: CudyRadioInfo[];
+  ssid?: string | null;
+  channel?: string | null;
+}
+
+export interface CudyWan {
+  ts?: number;
+  protocol?: string | null;
+  connected?: boolean;
+  status_word?: string | null;
+  ip?: string | null;
+  gateway?: string | null;
+  dns?: string | null;
+  mac?: string | null;
+  connected_seconds?: number | null;
+  rx_bytes?: number | null;
+  tx_bytes?: number | null;
 }
 
 export interface CudyClientsState {
@@ -161,9 +230,9 @@ export interface CudyState {
   clients?: CudyClientsState;
   mesh?: Record<string, unknown>;
   mesh_nodes?: Record<string, unknown>;
-  wan?: Record<string, unknown>;
+  wan?: CudyWan;
   lan?: Record<string, unknown>;
-  wireless?: Record<string, unknown>;
+  wireless?: CudyWireless;
   system?: Record<string, unknown>;
   [area: string]: unknown;
 }
