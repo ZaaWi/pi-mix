@@ -13,7 +13,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Activity } from 'lucide-react';
-import { correlation } from '../lib/cudy';
+import { correlation, linearSlope } from '../lib/cudy';
 
 interface SeriesPoint {
   ts: number;
@@ -33,6 +33,11 @@ const RANGES = [
   { label: 'Last 7 Days', seconds: 7 * 24 * 3600, step: '2h' },
   { label: 'Last 30 Days', seconds: 30 * 24 * 3600, step: '12h' },
 ];
+
+// Residential links are demand-limited, so idle buckets sit near 0 Mbps at any
+// SINR and dilute the RF-to-throughput correlation. Active samples are the
+// ones where the link actually had traffic to shape.
+const ACTIVE_MBPS_THRESHOLD = 0.5;
 
 const formatTime = (ts: number, rangeSeconds: number): string => {
   const date = new Date(ts * 1000);
@@ -79,6 +84,7 @@ export const CudyCorrelation: React.FC = () => {
   const [range, setRange] = useState(RANGES[0]);
   const [points, setPoints] = useState<CorrelationPoint[]>([]);
   const [mode, setMode] = useState<'overlay' | 'scatter'>('overlay');
+  const [excludeIdle, setExcludeIdle] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -139,17 +145,30 @@ export const CudyCorrelation: React.FC = () => {
 
   const stats = useMemo(() => {
     if (points.length === 0) return null;
-    const sinrValues = points.map((point) => point.sinr ?? 0);
     const mbpsValues = points.map((point) => point.mbps);
     const peak = Math.max(...mbpsValues);
     const mean = mbpsValues.reduce((sum, value) => sum + value, 0) / mbpsValues.length;
+
+    // Pearson r and the least-squares slope only make sense on real RF pairs:
+    // a missing SINR is not 0 dB, and idle buckets are not RF-limited.
+    const paired = points.filter((point) => point.sinr !== null && (!excludeIdle || point.mbps >= ACTIVE_MBPS_THRESHOLD));
+    const sinrValues = paired.map((point) => point.sinr as number);
+    const pairedMbps = paired.map((point) => point.mbps);
+
     return {
-      r: correlation(sinrValues, mbpsValues),
+      r: correlation(sinrValues, pairedMbps),
+      slope: linearSlope(sinrValues, pairedMbps),
       peak,
       mean,
       count: points.length,
+      active: paired.length,
     };
-  }, [points]);
+  }, [points, excludeIdle]);
+
+  const scatterPoints = useMemo(
+    () => points.filter((point) => point.sinr !== null && (!excludeIdle || point.mbps >= ACTIVE_MBPS_THRESHOLD)),
+    [points, excludeIdle],
+  );
 
   return (
     <section className="glass glass-panel cudy-section">
@@ -175,6 +194,14 @@ export const CudyCorrelation: React.FC = () => {
               Scatter
             </button>
           </div>
+          <label className="cudy-muted correlation-toggle">
+            <input
+              type="checkbox"
+              checked={excludeIdle}
+              onChange={(event) => setExcludeIdle(event.target.checked)}
+            />
+            Exclude idle (&lt; {ACTIVE_MBPS_THRESHOLD} Mbps)
+          </label>
           <select
             value={range.seconds}
             onChange={(event) => setRange(RANGES.find((item) => item.seconds === Number(event.target.value)) || RANGES[0])}
@@ -194,7 +221,12 @@ export const CudyCorrelation: React.FC = () => {
           <span>
             SINR↔throughput r = <strong>{stats.r === null ? '--' : stats.r.toFixed(2)}</strong>
           </span>
-          <span className="cudy-muted">{stats.count} aligned samples · demand-driven, not causal</span>
+          <span>
+            slope = <strong>{stats.slope === null ? '--' : stats.slope.toFixed(3)}</strong> Mbps/dB
+          </span>
+          <span className="cudy-muted">
+            {stats.active} of {stats.count} samples{excludeIdle ? ' above idle threshold' : ''} · demand-driven, not causal
+          </span>
         </div>
       )}
 
@@ -210,35 +242,60 @@ export const CudyCorrelation: React.FC = () => {
             <ComposedChart data={points} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
               <XAxis dataKey="time" stroke="#94a3b8" tick={{ fontSize: 11 }} minTickGap={24} />
-              <YAxis yAxisId="signal" stroke="#94a3b8" tick={{ fontSize: 11 }} width={48} domain={['auto', 'auto']} label={{ value: 'dB', angle: -90, position: 'insideLeft', fill: '#94a3b8', fontSize: 11 }} />
-              <YAxis yAxisId="rate" orientation="right" stroke="#94a3b8" tick={{ fontSize: 11 }} width={56} label={{ value: 'Mbps', angle: 90, position: 'insideRight', fill: '#94a3b8', fontSize: 11 }} />
+              <YAxis
+                yAxisId="sinr"
+                stroke="#a78bfa"
+                tick={{ fontSize: 11 }}
+                width={44}
+                domain={[-10, 30]}
+                label={{ value: 'SINR dB', angle: -90, position: 'insideLeft', fill: '#a78bfa', fontSize: 11 }}
+              />
+              <YAxis
+                yAxisId="rsrp"
+                orientation="right"
+                stroke="#34d399"
+                tick={{ fontSize: 11 }}
+                width={52}
+                domain={[-120, -60]}
+                label={{ value: 'RSRP dBm', angle: 90, position: 'insideRight', fill: '#34d399', fontSize: 11 }}
+              />
+              <YAxis
+                yAxisId="rate"
+                orientation="right"
+                stroke="#38bdf8"
+                tick={{ fontSize: 11 }}
+                width={56}
+                domain={[0, 'auto']}
+                label={{ value: 'Mbps', angle: 90, position: 'insideRight', fill: '#38bdf8', fontSize: 11 }}
+              />
               <Tooltip
                 contentStyle={{ backgroundColor: '#1e293b', border: 'none', borderRadius: '8px', color: '#f8fafc' }}
                 formatter={(value: unknown, name: unknown) => {
                   const numeric = Number(value);
                   const label = String(name);
                   if (label === 'Throughput') return [`${numeric.toFixed(2)} Mbps`, label];
+                  if (label === 'RSRP') return [`${numeric.toFixed(1)} dBm`, label];
                   return [`${numeric.toFixed(1)} dB`, label];
                 }}
               />
               <Legend wrapperStyle={{ fontSize: '0.78rem' }} />
               <Area yAxisId="rate" type="monotone" dataKey="mbps" name="Throughput" stroke="#38bdf8" fill="#38bdf8" fillOpacity={0.15} strokeWidth={2} dot={false} isAnimationActive={false} />
-              <Line yAxisId="signal" type="monotone" dataKey="sinr" name="SINR" stroke="#a78bfa" strokeWidth={2} dot={false} isAnimationActive={false} />
-              <Line yAxisId="signal" type="monotone" dataKey="rsrp" name="RSRP" stroke="#34d399" strokeWidth={2} dot={false} isAnimationActive={false} />
+              <Line yAxisId="sinr" type="monotone" dataKey="sinr" name="SINR" stroke="#a78bfa" strokeWidth={2} dot={false} isAnimationActive={false} />
+              <Line yAxisId="rsrp" type="monotone" dataKey="rsrp" name="RSRP" stroke="#34d399" strokeWidth={2} dot={false} isAnimationActive={false} />
             </ComposedChart>
           </ResponsiveContainer>
         ) : (
           <ResponsiveContainer width="100%" height={300}>
             <ScatterChart margin={{ top: 8, right: 12, left: 0, bottom: 8 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
-              <XAxis type="number" dataKey="sinr" name="SINR" unit=" dB" stroke="#94a3b8" tick={{ fontSize: 11 }} domain={['auto', 'auto']} />
+              <XAxis type="number" dataKey="sinr" name="SINR" unit=" dB" stroke="#94a3b8" tick={{ fontSize: 11 }} domain={[-10, 30]} />
               <YAxis type="number" dataKey="mbps" name="Throughput" unit=" Mbps" stroke="#94a3b8" tick={{ fontSize: 11 }} width={72} domain={[0, 'auto']} />
               <Tooltip
                 cursor={{ strokeDasharray: '3 3' }}
                 contentStyle={{ backgroundColor: '#1e293b', border: 'none', borderRadius: '8px', color: '#f8fafc' }}
                 formatter={(value: unknown, name: unknown) => [`${Number(value).toFixed(2)}${String(name) === 'SINR' ? ' dB' : ' Mbps'}`, String(name)]}
               />
-              <Scatter data={points} fill="#38bdf8" fillOpacity={0.7} isAnimationActive={false} />
+              <Scatter data={scatterPoints} fill="#38bdf8" fillOpacity={0.7} isAnimationActive={false} />
             </ScatterChart>
           </ResponsiveContainer>
         )}

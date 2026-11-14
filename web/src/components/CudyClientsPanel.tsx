@@ -21,13 +21,24 @@ interface HostInfo {
   ip?: string;
   color: string;
   peak: number;
+  combinedPeak: number;
+  online: boolean;
+  lastSeen: number;
 }
 
 const COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#22d3ee', '#fb7185', '#c084fc'];
+const OTHER_KEY = '__other__';
+const OTHER_CHART_KEY = 'other_clients';
+const MAX_CHART_HOSTS = 7;
+const HOG_WINDOW_SECONDS = 15 * 60;
+const HOG_MIN_SAMPLES = 3;
+const HOG_MIN_KBPS = 15_000; // 15 Mbps combined
+const HOG_MIN_SHARE = 0.6;
 
 const hostKey = (client: CudyClient): string => client.mac || client.ip || client.hostname || 'unknown';
 const hostName = (client: CudyClient): string => client.hostname || client.ip || client.mac || 'Unknown';
 const chartKey = (key: string): string => `host_${key.replace(/[^a-zA-Z0-9]/g, '_')}`;
+const displayName = (host: HostInfo): string => (host.online ? host.name : `${host.name} (disconnected)`);
 
 const chartTime = (ts: number, windowSeconds: number): string => {
   const date = new Date(ts * 1000);
@@ -75,51 +86,94 @@ export const CudyClientsPanel: React.FC<CudyClientsPanelProps> = ({ clients, tot
 
   const samples = useMemo(() => history.samples || [], [history]);
   const windowSeconds = history.window_seconds || 24 * 3600;
+  const nowTs = Math.floor(Date.now() / 1000);
 
   const hosts = useMemo<HostInfo[]>(() => {
+    const active = new Set(clients.map(hostKey));
     const byKey = new Map<string, HostInfo>();
-    for (const client of clients) {
+
+    const ensure = (client: CudyClient, ts: number): HostInfo => {
       const key = hostKey(client);
-      if (!byKey.has(key)) {
-        byKey.set(key, {
+      let host = byKey.get(key);
+      if (!host) {
+        host = {
           key,
           chartKey: chartKey(key),
           name: hostName(client),
           mac: client.mac,
           ip: client.ip,
-          color: COLORS[byKey.size % COLORS.length],
+          color: COLORS[0],
           peak: 0,
-        });
+          combinedPeak: 0,
+          online: active.has(key),
+          lastSeen: ts,
+        };
+        byKey.set(key, host);
+      } else {
+        if (!host.mac && client.mac) host.mac = client.mac;
+        if (!host.ip && client.ip) host.ip = client.ip;
+        if (client.hostname) host.name = client.hostname;
+        host.lastSeen = Math.max(host.lastSeen, ts);
       }
-    }
+      return host;
+    };
+
+    // Seed from the full 24h history so disconnected top talkers remain visible.
     for (const sample of samples) {
+      const ts = typeof sample.ts === 'number' ? sample.ts : 0;
       for (const client of sample.clients || []) {
-        const key = hostKey(client);
-        const host = byKey.get(key);
-        if (!host) continue;
+        const host = ensure(client, ts);
         host.peak = Math.max(host.peak, rate(client, metric));
+        host.combinedPeak = Math.max(host.combinedPeak, rate(client, 'down_kbps') + rate(client, 'up_kbps'));
       }
     }
-    const ordered = Array.from(byKey.values()).sort((a, b) => b.peak - a.peak);
-    ordered.forEach((host, index) => {
+
+    // Overlay the live snapshot so newly connected hosts appear immediately.
+    for (const client of clients) {
+      const host = ensure(client, nowTs);
+      host.online = true;
+      host.lastSeen = nowTs;
+      host.peak = Math.max(host.peak, rate(client, metric));
+      host.combinedPeak = Math.max(host.combinedPeak, rate(client, 'down_kbps') + rate(client, 'up_kbps'));
+    }
+
+    const ordered = Array.from(byKey.values()).sort((a, b) => b.peak - a.peak || b.combinedPeak - a.combinedPeak);
+    const top = ordered.slice(0, MAX_CHART_HOSTS);
+    const rest = ordered.slice(MAX_CHART_HOSTS);
+    top.forEach((host, index) => {
       host.color = COLORS[index % COLORS.length];
     });
-    return ordered.slice(0, 7);
-  }, [clients, samples, metric]);
+    if (rest.length === 0) return top;
+
+    const other: HostInfo = {
+      key: OTHER_KEY,
+      chartKey: OTHER_CHART_KEY,
+      name: `Other clients (${rest.length})`,
+      color: '#94a3b8',
+      peak: rest.reduce((sum, host) => sum + host.peak, 0),
+      combinedPeak: rest.reduce((sum, host) => sum + host.combinedPeak, 0),
+      online: rest.some((host) => host.online),
+      lastSeen: rest.reduce((latest, host) => Math.max(latest, host.lastSeen), 0),
+    };
+    return [...top, other];
+  }, [clients, samples, metric, nowTs]);
 
   const chartData = useMemo(() => {
-    const keys = new Set(hosts.map((host) => host.key));
+    const topHosts = hosts.filter((host) => host.key !== OTHER_KEY);
+    const hasOther = hosts.some((host) => host.key === OTHER_KEY);
+    const byKey = new Map(topHosts.map((host) => [host.key, host]));
     return samples.map((sample) => {
       const row: Record<string, number | string> = {
         ts: sample.ts,
         time: chartTime(sample.ts, windowSeconds),
       };
-      for (const host of hosts) row[host.chartKey] = 0;
+      for (const host of topHosts) row[host.chartKey] = 0;
+      if (hasOther) row[OTHER_CHART_KEY] = 0;
       for (const client of sample.clients || []) {
         const key = hostKey(client);
-        if (!keys.has(key)) continue;
-        const host = hosts.find((item) => item.key === key);
+        const host = byKey.get(key);
         if (host) row[host.chartKey] = rate(client, metric);
+        else if (hasOther) row[OTHER_CHART_KEY] = Number(row[OTHER_CHART_KEY] || 0) + rate(client, metric);
       }
       return row;
     });
@@ -128,17 +182,46 @@ export const CudyClientsPanel: React.FC<CudyClientsPanelProps> = ({ clients, tot
   const totalDown = clients.reduce((sum, client) => sum + rate(client, 'down_kbps'), 0);
   const totalUp = clients.reduce((sum, client) => sum + rate(client, 'up_kbps'), 0);
 
+  const hogKeys = useMemo(() => {
+    const cutoff = nowTs - HOG_WINDOW_SECONDS;
+    const recent = samples.filter((sample) => sample.ts >= cutoff);
+    // Include the live snapshot if the history poll has not caught up yet.
+    const latest = recent.reduce((max, sample) => Math.max(max, sample.ts), 0);
+    if (clients.length > 0 && nowTs - latest >= 30) {
+      recent.push({ ts: nowTs, clients });
+    }
+
+    const counts = new Map<string, number>();
+    for (const sample of recent) {
+      const entries = (sample.clients || []).map((client) => ({
+        key: hostKey(client),
+        kbps: rate(client, 'down_kbps') + rate(client, 'up_kbps'),
+      }));
+      const total = entries.reduce((sum, entry) => sum + entry.kbps, 0);
+      if (total <= 0) continue;
+      for (const entry of entries) {
+        if (entry.kbps > HOG_MIN_KBPS && entry.kbps / total > HOG_MIN_SHARE) {
+          counts.set(entry.key, (counts.get(entry.key) || 0) + 1);
+        }
+      }
+    }
+    return new Set(
+      Array.from(counts.entries())
+        .filter(([, count]) => count >= HOG_MIN_SAMPLES)
+        .map(([key]) => key),
+    );
+  }, [samples, clients, nowTs]);
+
   const ranked = useMemo(() => {
     return clients
       .map((client) => {
         const down = rate(client, 'down_kbps');
         const up = rate(client, 'up_kbps');
         const share = totalDown > 0 ? down / totalDown : 0;
-        const hog = (share > 0.5 && down > 2000) || (share > 0.25 && down > 10000);
-        return { client, down, up, share, hog };
+        return { client, down, up, share, hog: hogKeys.has(hostKey(client)) };
       })
       .sort((a, b) => b.down - a.down);
-  }, [clients, totalDown]);
+  }, [clients, totalDown, hogKeys]);
 
   return (
     <section className="glass glass-panel cudy-section">
@@ -177,7 +260,7 @@ export const CudyClientsPanel: React.FC<CudyClientsPanelProps> = ({ clients, tot
         <span className="cudy-muted">
           Live total <strong>{fmtKbps(totalDown)}</strong> down · <strong>{fmtKbps(totalUp)}</strong> up
         </span>
-        <span className="cudy-muted">per-host history: {samples.length} samples over 24h</span>
+        <span className="cudy-muted">per-host history: {samples.length} samples over 24h · top {MAX_CHART_HOSTS} + Other</span>
       </div>
 
       {error ? (
@@ -199,7 +282,7 @@ export const CudyClientsPanel: React.FC<CudyClientsPanelProps> = ({ clients, tot
                   key={host.key}
                   type="monotone"
                   dataKey={host.chartKey}
-                  name={host.name}
+                  name={host.key === OTHER_KEY ? host.name : displayName(host)}
                   stackId="clients"
                   stroke={host.color}
                   fill={host.color}
@@ -223,7 +306,10 @@ export const CudyClientsPanel: React.FC<CudyClientsPanelProps> = ({ clients, tot
               <tr>
                 <th>Hostname</th>
                 <th>IP</th>
+                <th>MAC</th>
                 <th>Connection</th>
+                <th className="num">Signal</th>
+                <th>Internet</th>
                 <th className="num">Down</th>
                 <th className="num">Up</th>
                 <th className="num">Share</th>
@@ -237,14 +323,24 @@ export const CudyClientsPanel: React.FC<CudyClientsPanelProps> = ({ clients, tot
                     <span className="client-name">
                       {hostName(client)}
                       {hog && (
-                        <span className="badge badge-hog" title="Sustained hog: large share and high absolute rate">
+                        <span
+                          className="badge badge-hog"
+                          title="Sustained hog: combined up+down above 15 Mbps and 60% share for at least 3 samples in the last 15 minutes"
+                        >
                           <Flame size={12} /> Hog
                         </span>
                       )}
                     </span>
                   </td>
                   <td className="mono">{client.ip || '--'}</td>
-                  <td>{client.conn_type || (client.internet ? 'Online' : 'Unknown')}</td>
+                  <td className="mono">{client.mac || '--'}</td>
+                  <td>{client.conn_type || '--'}</td>
+                  <td className="num">{typeof client.signal === 'number' ? `${client.signal} dB` : '--'}</td>
+                  <td>
+                    <span className={`badge ${client.internet ? 'badge-good' : 'badge-bad'}`}>
+                      {client.internet ? 'Online' : 'Blocked'}
+                    </span>
+                  </td>
                   <td className="num">{fmtKbps(down)}</td>
                   <td className="num">{fmtKbps(up)}</td>
                   <td className="num">{totalDown > 0 ? `${(share * 100).toFixed(0)}%` : '--'}</td>

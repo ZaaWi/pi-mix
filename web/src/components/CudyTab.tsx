@@ -14,7 +14,7 @@ import { CudyCorrelation } from './CudyCorrelation';
 import { CudyRadioPanel } from './CudyRadioPanel';
 import { CudyTimeline } from './CudyTimeline';
 import { CudyUsagePanel } from './CudyUsagePanel';
-import { CudyEvent, CudyInterfaceStats, CudyState } from '../types';
+import { CudyEvent, CudyEventSummary, CudyInterfaceStats, CudyState } from '../types';
 import { fmtBytes, fmtCount, fmtDuration, fmtRate } from '../lib/cudy';
 
 interface CudyTabProps {
@@ -28,7 +28,7 @@ const CUDY_METRICS: Record<string, MetricConfig> = {
   'sensor_cudy_rsrp': { label: 'RSRP', color: '#38bdf8', unit: 'dBm', group: 'Signal' },
   'sensor_cudy_rsrq': { label: 'RSRQ', color: '#818cf8', unit: 'dB', group: 'Signal' },
   'sensor_cudy_sinr': { label: 'SINR', color: '#a78bfa', unit: 'dB', group: 'Signal' },
-  'sensor_cudy_rssi': { label: 'RSSI', color: '#c084fc', unit: 'dBm', group: 'Signal' },
+  'sensor_cudy_rssi': { label: 'RSSI', color: '#c084fc', unit: 'CSQ', group: 'Signal' },
 
   'sensor_cudy_band': { label: 'Band', color: '#fbbf24', agg: 'max', step: true, group: 'Link' },
   'sensor_cudy_connected': { label: 'Connected (1/0)', color: '#34d399', agg: 'max', step: true, group: 'Link' },
@@ -45,8 +45,15 @@ const CUDY_METRICS: Record<string, MetricConfig> = {
   'sensor_cudy_cellular_tx_bytes': { label: 'Cellular upload', color: '#818cf8', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
   'sensor_cudy_lan_rx_bytes': { label: 'LAN download', color: '#34d399', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
   'sensor_cudy_lan_tx_bytes': { label: 'LAN upload', color: '#fbbf24', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
-  'sensor_cudy_wn001_rx_bytes': { label: 'WAN download', color: '#22d3ee', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
-  'sensor_cudy_wn001_tx_bytes': { label: 'WAN upload', color: '#f472b6', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_wlan24_rx_bytes': { label: 'WLAN 2.4G download', color: '#22d3ee', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_wlan24_tx_bytes': { label: 'WLAN 2.4G upload', color: '#f472b6', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_wlan5_rx_bytes': { label: 'WLAN 5G download', color: '#2dd4bf', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_wlan5_tx_bytes': { label: 'WLAN 5G upload', color: '#fb7185', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  // Legacy WLAN names retained so pre-canonical history stays selectable.
+  'sensor_cudy_wn001_rx_bytes': { label: 'WLAN 2.4G download (legacy)', color: '#0e7490', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_wn001_tx_bytes': { label: 'WLAN 2.4G upload (legacy)', color: '#9d174d', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_1_rx_bytes': { label: 'WLAN 5G download (legacy)', color: '#0f766e', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
+  'sensor_cudy_1_tx_bytes': { label: 'WLAN 5G upload (legacy)', color: '#be123c', agg: 'last', rate: true, unit: 'B/s', format: fmtRate, group: 'Traffic' },
 
   'sensor_cudy_current_bytes': { label: 'Session traffic', color: '#fbbf24', agg: 'last', unit: 'B', format: fmtBytes, group: 'Usage' },
   'sensor_cudy_session_traffic_bytes': { label: 'Modem session traffic', color: '#fb7185', agg: 'last', unit: 'B', format: fmtBytes, group: 'Usage' },
@@ -54,10 +61,19 @@ const CUDY_METRICS: Record<string, MetricConfig> = {
   'sensor_cudy_total_bytes': { label: 'Total traffic', color: '#a78bfa', agg: 'last', unit: 'B', format: fmtBytes, group: 'Usage' },
 };
 
-const interfaceLabel = (name: string): string => {
-  if (name === '~${WN001}') return 'WAN';
-  if (name === '1') return 'WAN (alt)';
+const interfaceLabel = (name: string, stats?: CudyInterfaceStats): string => {
+  // The collector now publishes canonical wlan24/wlan5 keys with a label.
+  if (stats?.label) return stats.label;
+  if (name === '~${WN001}' || name === 'wn001' || name === 'wlan24') return 'WLAN 2.4G';
+  if (name === '1' || name === 'wlan5') return 'WLAN 5G';
   return name;
+};
+
+const cleanSsid = (value?: string | null): string => {
+  const trimmed = (value || '').trim();
+  // LuCI sometimes leaks the unexpanded firmware template token as the SSID.
+  if (!trimmed || /^~?\$\{WN\d+\}$/i.test(trimmed)) return '--';
+  return trimmed;
 };
 
 const eventKey = (event: CudyEvent): string =>
@@ -73,10 +89,12 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
   const mesh = cudy?.mesh as { device_name?: string; mesh_units?: string; role?: string } | undefined;
   const meshNodes = cudy?.mesh_nodes as { nodes?: unknown[]; count?: number } | undefined;
   const lan = cudy?.lan as { ip?: string; mac?: string } | undefined;
-  const wireless = cudy?.wireless as { ssid?: string; channel?: string } | undefined;
+  const wireless = cudy?.wireless;
+  const wan = cudy?.wan;
   const interfaces = cudy?.interfaces;
 
   const [storedEvents, setStoredEvents] = useState<CudyEvent[]>([]);
+  const [eventSummary, setEventSummary] = useState<CudyEventSummary>({});
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,8 +103,11 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
         const since = Math.floor(Date.now() / 1000) - 30 * 24 * 3600;
         const res = await fetch(`/api/cudy/events?since=${since}&limit=1000`, { signal: controller.signal });
         if (!res.ok) return;
-        const json: { events?: CudyEvent[] } = await res.json();
-        if (!controller.signal.aborted) setStoredEvents(json.events || []);
+        const json: { events?: CudyEvent[]; summary?: CudyEventSummary } = await res.json();
+        if (!controller.signal.aborted) {
+          setStoredEvents(json.events || []);
+          setEventSummary(json.summary || {});
+        }
       } catch {
         /* the timeline is optional; SSE events still merge in */
       }
@@ -115,7 +136,7 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
         entries.push([name, stats as CudyInterfaceStats]);
       }
     }
-    return entries.sort((a, b) => interfaceLabel(a[0]).localeCompare(interfaceLabel(b[0])));
+    return entries.sort((a, b) => interfaceLabel(a[0], a[1]).localeCompare(interfaceLabel(b[0], b[1])));
   }, [interfaces]);
 
   // Live throughput derived from consecutive retained interface snapshots.
@@ -185,12 +206,20 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
           subText={lan?.ip ? `LAN ${lan.ip}` : `Mode ${cellular.mode ?? '--'}`}
         />
         <SensorCard
-          title="Bandwidth"
+          title="PCC bandwidth"
           icon={<Gauge color="#fbbf24" />}
           value={cellular.dl_bandwidth_mhz ? `${cellular.dl_bandwidth_mhz} / ${cellular.ul_bandwidth_mhz ?? '--'}` : '--'}
-          unit="MHz"
+          unit="MHz DL / UL"
           isPulse={false}
-          subText={`Mode ${cellular.mode ?? '--'} · PCC ${cellular.pcc ?? '--'}`}
+          subText={`Mode ${cellular.mode ?? '--'} · ${caCount > 0 ? `${caCount}CA` : 'no CA'} · PCC ${cellular.pcc ?? '--'}`}
+        />
+        <SensorCard
+          title="Ethernet WAN"
+          icon={<Router color="#22d3ee" />}
+          value={wan ? (wan.connected ? 'Connected' : 'Standby') : '--'}
+          unit=""
+          isPulse={false}
+          subText={wan ? [wan.protocol, wan.status_word].filter(Boolean).join(' · ') || 'WAN snapshot available' : 'Waiting for WAN state'}
         />
         <SensorCard
           title="Uptime"
@@ -202,11 +231,16 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
         />
       </div>
 
-      <CudyRadioPanel cellular={cellular} interfaces={interfaces} events={events} />
-      <CudyUsagePanel usage={usage} config={usageConfig} />
+      <CudyRadioPanel
+        cellular={cellular}
+        interfaces={interfaces}
+        cellSinceTs={eventSummary.cell_since_ts}
+        simSlot={usageConfig.sim_slot}
+      />
+      <CudyUsagePanel usage={usage} config={usageConfig} cellular={cellular} />
       <CudyClientsPanel clients={clients} totalClients={clientTotal} truncated={clientsState?.truncated} />
       <CudyCorrelation />
-      <CudyTimeline events={events} cellular={cellular} />
+      <CudyTimeline events={events} cellular={cellular} summary={eventSummary} />
 
       <section className="glass glass-panel cudy-section">
         <div className="cudy-section-head">
@@ -226,7 +260,8 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
                   <th className="num">TX</th>
                   <th className="num">RX pkts</th>
                   <th className="num">TX pkts</th>
-                  <th className="num">Errors / drops</th>
+                  <th className="num">RX errs</th>
+                  <th className="num">TX errs</th>
                   <th className="num">RX/s</th>
                   <th className="num">TX/s</th>
                 </tr>
@@ -234,14 +269,13 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
               <tbody>
                 {ifaceEntries.map(([name, stats]) => (
                   <tr key={name}>
-                    <td>{interfaceLabel(name)}</td>
+                    <td>{interfaceLabel(name, stats)}</td>
                     <td className="num">{fmtBytes(stats.rxbytes)}</td>
                     <td className="num">{fmtBytes(stats.txbytes)}</td>
                     <td className="num">{fmtCount(stats.rxpkts)}</td>
                     <td className="num">{fmtCount(stats.txpkts)}</td>
-                    <td className="num">
-                      {fmtCount((stats.rxerrs ?? 0) + (stats.txerrs ?? 0) + (stats.rxdrop ?? 0) + (stats.txdrop ?? 0))}
-                    </td>
+                    <td className="num" title={`RX drops: ${fmtCount(stats.rxdrop)}`}>{fmtCount(stats.rxerrs)}</td>
+                    <td className="num" title={`TX drops: ${fmtCount(stats.txdrop)}`}>{fmtCount(stats.txerrs)}</td>
                     <td className="num">{fmtRate(ifaceRates[name]?.rx)}</td>
                     <td className="num">{fmtRate(ifaceRates[name]?.tx)}</td>
                   </tr>
@@ -267,13 +301,22 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
           <div className="info-row"><dt>Role</dt><dd>{mesh?.role || '--'}</dd></div>
           <div className="info-row"><dt>Mesh units</dt><dd>{mesh?.mesh_units || '--'}</dd></div>
           <div className="info-row"><dt>Mesh nodes</dt><dd>{fmtCount(meshNodes?.count ?? meshNodes?.nodes?.length)}</dd></div>
-          <div className="info-row"><dt>SSID</dt><dd>{wireless?.ssid || '--'}</dd></div>
-          <div className="info-row"><dt>Wi-Fi channel</dt><dd>{wireless?.channel || '--'}</dd></div>
+          <div className="info-row"><dt>SSID 2.4G</dt><dd>{cleanSsid(wireless?.wlan24?.ssid ?? wireless?.ssid)}</dd></div>
+          <div className="info-row"><dt>SSID 5G</dt><dd>{cleanSsid(wireless?.wlan5?.ssid)}</dd></div>
+          <div className="info-row"><dt>Wi-Fi channel</dt><dd>{[wireless?.wlan24?.channel, wireless?.wlan5?.channel].filter(Boolean).join(' · ') || wireless?.channel || '--'}</dd></div>
           <div className="info-row"><dt>LAN IP</dt><dd className="mono">{lan?.ip || '--'}</dd></div>
           <div className="info-row"><dt>LAN MAC</dt><dd className="mono">{lan?.mac || '--'}</dd></div>
           <div className="info-row"><dt>Firmware</dt><dd>{system?.firmware || '--'}</dd></div>
-          <div className="info-row"><dt>WAN status</dt><dd>{cellular.network_type || '--'}</dd></div>
-          <div className="info-row"><dt>SIM slot</dt><dd>{usageConfig.sim_slot || '--'}</dd></div>
+          <div className="info-row">
+            <dt>Ethernet WAN</dt>
+            <dd>
+              {wan
+                ? `${wan.connected ? 'Connected' : 'Standby'}${wan.status_word ? ` · ${wan.status_word}` : ''}${wan.protocol ? ` · ${wan.protocol}` : ''}`
+                : '--'}
+            </dd>
+          </div>
+          <div className="info-row"><dt>Mobile link</dt><dd>{cellular.network_type || '--'}</dd></div>
+          <div className="info-row"><dt>SIM</dt><dd>{cellular.sim || (usageConfig.sim_slot ? `SIM ${usageConfig.sim_slot}` : '--')}</dd></div>
           <div className="info-row"><dt>Public IP</dt><dd className="mono">{cellular.public_ip || '--'}</dd></div>
         </dl>
       </section>

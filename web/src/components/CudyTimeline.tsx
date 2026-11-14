@@ -10,12 +10,14 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { CudyCellular, CudyEvent } from '../types';
+import { CudyCellular, CudyEvent, CudyEventSummary } from '../types';
 import { fmtAgo, fmtDuration } from '../lib/cudy';
 
 interface CudyTimelineProps {
   events: CudyEvent[];
   cellular?: CudyCellular;
+  /** Server-side timers over the full event ZSET; avoids 1000-event eviction. */
+  summary?: CudyEventSummary;
 }
 
 const eventTs = (event: CudyEvent): number => (typeof event.ts === 'number' ? event.ts : 0);
@@ -105,7 +107,7 @@ const describe = (event: CudyEvent): EventDisplay => {
   }
 };
 
-export const CudyTimeline: React.FC<CudyTimelineProps> = ({ events, cellular }) => {
+export const CudyTimeline: React.FC<CudyTimelineProps> = ({ events, cellular, summary }) => {
   const now = Math.floor(Date.now() / 1000);
   const connectedSeconds = cellular?.connected_seconds ?? 0;
 
@@ -122,20 +124,23 @@ export const CudyTimeline: React.FC<CudyTimelineProps> = ({ events, cellular }) 
       .filter((event) => event.kind === 'cell_change')
       .sort((a, b) => eventTs(b) - eventTs(a))[0];
 
-    const lastReconnect = lastReconnectEvent ? eventTs(lastReconnectEvent) : connectedSeconds > 0 ? now - connectedSeconds : 0;
-    const ipSince = lastIPEvent ? eventTs(lastIPEvent) : connectedSeconds > 0 ? now - connectedSeconds : 0;
-    const cellSince = lastCellEvent ? eventTs(lastCellEvent) : connectedSeconds > 0 ? now - connectedSeconds : 0;
+    const connectedFallback = connectedSeconds > 0 ? now - connectedSeconds : 0;
+    // The server summary is computed over the full durable ZSET, so prefer it
+    // over the capped event slice returned to the dashboard.
+    const lastReconnect = summary?.last_reconnect_ts || (lastReconnectEvent ? eventTs(lastReconnectEvent) : connectedFallback);
+    const ipSince = summary?.ip_since_ts || (lastIPEvent ? eventTs(lastIPEvent) : connectedFallback);
+    const cellSince = summary?.cell_since_ts || (lastCellEvent ? eventTs(lastCellEvent) : connectedFallback);
 
     return {
-      reconnects24h: reconnects(24 * 3600),
-      reconnects7d: reconnects(7 * 24 * 3600),
-      reconnects30d: reconnects(30 * 24 * 3600),
+      reconnects24h: summary?.reconnects_24h ?? reconnects(24 * 3600),
+      reconnects7d: summary?.reconnects_7d ?? reconnects(7 * 24 * 3600),
+      reconnects30d: summary?.reconnects_30d ?? reconnects(30 * 24 * 3600),
       lastReconnect,
       ipSince,
       cellSince,
-      hasCellEvent: !!lastCellEvent,
+      hasCellEvent: !!summary?.cell_since_ts || !!lastCellEvent,
     };
-  }, [events, now, connectedSeconds]);
+  }, [events, now, connectedSeconds, summary]);
 
   const recent = useMemo(
     () => [...events].sort((a, b) => eventTs(b) - eventTs(a)).slice(0, 40),

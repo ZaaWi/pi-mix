@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Layers, Radio, Signal } from 'lucide-react';
-import { CudyCellular, CudyEvent, CudyInterfaceStats } from '../types';
+import { CudyCellular, CudyInterfaceStats } from '../types';
 import {
   RSRP_SPEC,
   RSRQ_SPEC,
@@ -16,7 +16,10 @@ import {
 interface CudyRadioPanelProps {
   cellular?: CudyCellular;
   interfaces?: { ts?: number; [name: string]: CudyInterfaceStats | number | undefined };
-  events: CudyEvent[];
+  /** Server-side cell-change timestamp from the event summary. */
+  cellSinceTs?: number;
+  /** Router usage-config SIM slot, used when cellular.sim is absent. */
+  simSlot?: string;
 }
 
 const SignalGauge: React.FC<{ spec: SignalSpec; value?: number | null }> = ({ spec, value }) => {
@@ -43,7 +46,7 @@ const SignalGauge: React.FC<{ spec: SignalSpec; value?: number | null }> = ({ sp
 
 const normalizeCarrier = (text?: string | null): string => (text || '').replace(/\s+/g, ' ').trim();
 
-export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interfaces, events }) => {
+export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interfaces, cellSinceTs, simSlot }) => {
   const decoded = decodeCellId(cellular?.cell_id, cellular?.cell_id_num);
   const sccList = useMemo(() => {
     const list = cellular?.scc_list?.length ? cellular.scc_list : cellular?.scc ? [cellular.scc] : [];
@@ -61,14 +64,10 @@ export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interf
   const caCount = cellular?.ca_count ?? (carriers.length > 0 ? carriers.length : 0);
 
   const cellSince = useMemo(() => {
-    const now = Math.floor(Date.now() / 1000);
-    const last = events
-      .filter((event) => event.kind === 'cell_change' && typeof event.ts === 'number')
-      .sort((a, b) => Number(b.ts) - Number(a.ts))[0];
-    if (last?.ts) return Number(last.ts);
-    if (cellular?.connected_seconds) return now - cellular.connected_seconds;
+    if (cellSinceTs) return cellSinceTs;
+    if (cellular?.connected_seconds) return Math.floor(Date.now() / 1000) - cellular.connected_seconds;
     return 0;
-  }, [events, cellular?.connected_seconds]);
+  }, [cellSinceTs, cellular?.connected_seconds]);
 
   const health = useMemo(() => {
     let penalty = 0;
@@ -138,10 +137,24 @@ export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interf
           <div className="info-row"><dt>PCI</dt><dd>{cellular?.pcid ?? '--'}</dd></div>
           <div className="info-row"><dt>Band</dt><dd>{cellular?.band ? `LTE Band ${cellular.band}` : '--'}</dd></div>
           <div className="info-row">
-            <dt>Bandwidth DL / UL</dt>
+            <dt>PCC bandwidth (DL / UL)</dt>
             <dd>{cellular?.dl_bandwidth_mhz ? `${cellular.dl_bandwidth_mhz} / ${cellular.ul_bandwidth_mhz ?? '--'} MHz` : '--'}</dd>
           </div>
+          <div className="info-row">
+            <dt>CA bandwidth</dt>
+            <dd>
+              {bandwidth > 0
+                ? `${bandwidth} MHz${caCount > 1 ? ` (${caCount} carriers aggregated)` : ' (PCC only)'}`
+                : '--'}
+            </dd>
+          </div>
           <div className="info-row"><dt>MCC / MNC</dt><dd>{cellular?.mcc || '--'} / {cellular?.mnc || '--'}</dd></div>
+          <div className="info-row">
+            <dt>MCCMNC</dt>
+            <dd>{cellular?.mccmnc || [cellular?.mcc, cellular?.mnc].filter(Boolean).join('') || '--'}</dd>
+          </div>
+          <div className="info-row"><dt>SIM</dt><dd>{cellular?.sim || (simSlot ? `SIM ${simSlot}` : '--')}</dd></div>
+          <div className="info-row"><dt>Modem firmware</dt><dd className="mono">{cellular?.modem_version || '--'}</dd></div>
           <div className="info-row"><dt>Network / mode</dt><dd>{[cellular?.network_type, cellular?.mode].filter(Boolean).join(' · ') || '--'}</dd></div>
           <div className="info-row"><dt>Connected time</dt><dd>{fmtDuration(cellular?.connected_seconds)}</dd></div>
           <div className="info-row">
