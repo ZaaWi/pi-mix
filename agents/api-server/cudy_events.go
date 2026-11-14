@@ -17,8 +17,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Durable Cudy bookkeeping keys. The event ZSET is high-frequency, so link
-// timers live in a hash that cannot be evicted by a busy client timeline.
+// Cudy bookkeeping keys. Link timers are stored separately from the bounded
+// event timeline so trimming events does not discard the current timers.
 const (
 	cudyStateMetaKey     = "pi-mix:cudy:state_meta"
 	cudyClientsKey       = "pi-mix:cudy:clients"
@@ -26,19 +26,19 @@ const (
 	cudyClientLeaveDelay = int64(10 * 60)
 )
 
-// redisHashStore is the subset of the Redis client used by the Cudy hash
-// backed features. It is an interface so the config/state logic is testable
-// without a live Redis.
-type redisHashStore interface {
+// redisCudyStore uses commands allowed by the pi-mix ACL. HGetAll is only
+// needed to read legacy config hashes.
+type redisCudyStore interface {
+	Get(ctx context.Context, key string) *redis.StringCmd
+	Set(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd
 	HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd
-	HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd
 }
 
-// cudyStoreOverride lets tests exercise the hash-backed paths without a live
+// cudyStoreOverride lets tests exercise the config/state paths without a live
 // Redis. Production always uses historyCache.
-var cudyStoreOverride redisHashStore
+var cudyStoreOverride redisCudyStore
 
-func cudyHashStore() redisHashStore {
+func cudyStore() redisCudyStore {
 	if cudyStoreOverride != nil {
 		return cudyStoreOverride
 	}
@@ -337,15 +337,14 @@ func persistCudyEvent(ev cudyEvent) {
 }
 
 // cudyStateMeta is the durable link bookkeeping exposed with the event
-// timeline. Keeping it in a hash means a busy client/cell event stream can
-// never evict the cell/IP/reconnect timers past the bounded event window.
+// timeline. Its JSON snapshot outlives the bounded client/cell event window.
 type cudyStateMeta struct {
-	CurrentCellID   string
-	CellSinceTS     int64
-	CurrentPublicIP string
-	IPSinceTS       int64
-	LastReconnectTS int64
-	LastRebootTS    int64
+	CurrentCellID   string `json:"current_cell_id"`
+	CellSinceTS     int64  `json:"cell_since_ts"`
+	CurrentPublicIP string `json:"current_public_ip"`
+	IPSinceTS       int64  `json:"ip_since_ts"`
+	LastReconnectTS int64  `json:"last_reconnect_ts"`
+	LastRebootTS    int64  `json:"last_reboot_ts"`
 }
 
 var (
@@ -353,42 +352,36 @@ var (
 	cudyMeta   cudyStateMeta
 )
 
-func parseMetaInt(s string) int64 {
-	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	return n
-}
-
-func loadCudyStateMeta(ctx context.Context, store redisHashStore) cudyStateMeta {
+func loadCudyStateMeta(ctx context.Context, store redisCudyStore) cudyStateMeta {
 	var meta cudyStateMeta
 	if store == nil {
 		return meta
 	}
-	vals, err := store.HGetAll(ctx, cudyStateMetaKey).Result()
+	raw, err := store.Get(ctx, cudyStateMetaKey).Bytes()
+	if err == redis.Nil {
+		return meta
+	}
 	if err != nil {
 		log.Printf("cudy state meta load failed: %v", err)
 		return meta
 	}
-	meta.CurrentCellID = vals["current_cell_id"]
-	meta.CurrentPublicIP = vals["current_public_ip"]
-	meta.CellSinceTS = parseMetaInt(vals["cell_since_ts"])
-	meta.IPSinceTS = parseMetaInt(vals["ip_since_ts"])
-	meta.LastReconnectTS = parseMetaInt(vals["last_reconnect_ts"])
-	meta.LastRebootTS = parseMetaInt(vals["last_reboot_ts"])
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		log.Printf("cudy state meta decode failed: %v", err)
+		return cudyStateMeta{}
+	}
 	return meta
 }
 
-func saveCudyStateMeta(ctx context.Context, store redisHashStore, meta cudyStateMeta) {
+func saveCudyStateMeta(ctx context.Context, store redisCudyStore, meta cudyStateMeta) {
 	if store == nil {
 		return
 	}
-	_, err := store.HSet(ctx, cudyStateMetaKey,
-		"current_cell_id", meta.CurrentCellID,
-		"cell_since_ts", strconv.FormatInt(meta.CellSinceTS, 10),
-		"current_public_ip", meta.CurrentPublicIP,
-		"ip_since_ts", strconv.FormatInt(meta.IPSinceTS, 10),
-		"last_reconnect_ts", strconv.FormatInt(meta.LastReconnectTS, 10),
-		"last_reboot_ts", strconv.FormatInt(meta.LastRebootTS, 10),
-	).Result()
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		log.Printf("cudy state meta encode failed: %v", err)
+		return
+	}
+	err = store.Set(ctx, cudyStateMetaKey, raw, 14*24*time.Hour).Err()
 	if err != nil {
 		log.Printf("cudy state meta save failed: %v", err)
 	}
@@ -396,7 +389,7 @@ func saveCudyStateMeta(ctx context.Context, store redisHashStore, meta cudyState
 
 // hydrateCudyState loads the durable link timers and seeds the state-diff
 // baseline so an API restart does not forget the current cell or public IP.
-func hydrateCudyState(ctx context.Context, store redisHashStore) {
+func hydrateCudyState(ctx context.Context, store redisCudyStore) {
 	meta := loadCudyStateMeta(ctx, store)
 	cudyMetaMu.Lock()
 	cudyMeta = meta
@@ -421,7 +414,7 @@ func cudyMetaSnapshot() cudyStateMeta {
 func saveCudyMetaSnapshot(meta cudyStateMeta) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	saveCudyStateMeta(ctx, cudyHashStore(), meta)
+	saveCudyStateMeta(ctx, cudyStore(), meta)
 }
 
 // updateCudyMeta advances the durable link timers for a stored event.
@@ -507,8 +500,8 @@ func numericInt64(v interface{}) (int64, bool) {
 	return 0, false
 }
 
-// persistCudyClientSample stores one client snapshot in a 24h ZSET and hard
-// caps the set at cudyClientMax entries on every write.
+// persistCudyClientSample stores one client snapshot in a ZSET and prunes
+// samples older than 24 hours using commands allowed by the pi-mix ACL.
 func persistCudyClientSample(sample clientSample) {
 	if historyCache == nil {
 		return
@@ -522,8 +515,6 @@ func persistCudyClientSample(sample clientSample) {
 	trimBefore := strconv.FormatInt(time.Now().Unix()-cudyClientWindow, 10)
 	pipe := historyCache.Pipeline()
 	pipe.ZAdd(ctx, cudyClientsKey, redis.Z{Score: float64(sample.TS), Member: string(member)})
-	// Mandatory hard cap: keep only the newest 1440 samples.
-	pipe.ZRemRangeByRank(ctx, cudyClientsKey, 0, -1441)
 	pipe.ZRemRangeByScore(ctx, cudyClientsKey, "-inf", trimBefore)
 	if _, err := pipe.Exec(ctx); err != nil {
 		log.Printf("cudy client history persist failed: %v", err)
@@ -1220,13 +1211,44 @@ func parseResetDay(v interface{}) (int, bool) {
 	return day, true
 }
 
-func loadCudyConfig(ctx context.Context, store redisHashStore, usageConfig map[string]interface{}) cudyConfigResponse {
+// loadCudyConfigValues reads JSON overrides, falling back to HGETALL only
+// when GET reports a legacy hash. PUT preserves these values during migration.
+func loadCudyConfigValues(ctx context.Context, store redisCudyStore) (map[string]interface{}, error) {
+	raw, err := store.Get(ctx, cudyConfigKey).Bytes()
+	if err == redis.Nil {
+		return make(map[string]interface{}), nil
+	}
+	if err != nil {
+		if !strings.HasPrefix(err.Error(), "WRONGTYPE ") {
+			return nil, err
+		}
+		legacy, err := store.HGetAll(ctx, cudyConfigKey).Result()
+		if err != nil {
+			return nil, err
+		}
+		values := make(map[string]interface{}, len(legacy))
+		for key, value := range legacy {
+			values[key] = value
+		}
+		return values, nil
+	}
+	var values map[string]interface{}
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, err
+	}
+	if values == nil {
+		values = make(map[string]interface{})
+	}
+	return values, nil
+}
+
+func loadCudyConfig(ctx context.Context, store redisCudyStore, usageConfig map[string]interface{}) cudyConfigResponse {
 	resp := cudyConfigResponse{ResetDay: 1, Source: "default"}
 	redisCap := false
 	redisDay := false
 	if store != nil {
-		if vals, err := store.HGetAll(ctx, cudyConfigKey).Result(); err == nil {
-			if gb, ok := parsePositiveFloat(vals["plan_cap_gb"]); ok {
+		if vals, err := loadCudyConfigValues(ctx, store); err == nil {
+			if gb, ok := parsePositiveFloat(fmt.Sprint(vals["plan_cap_gb"])); ok {
 				resp.PlanCapGB = gb
 				resp.Source = "redis"
 				resp.Configured = true
@@ -1272,7 +1294,7 @@ func handleCudyConfig(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		cfg := loadCudyConfig(ctx, cudyHashStore(), cudyUsageConfigSnapshot())
+		cfg := loadCudyConfig(ctx, cudyStore(), cudyUsageConfigSnapshot())
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(cfg)
 	case http.MethodPut:
@@ -1283,7 +1305,7 @@ func handleCudyConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func handlePutCudyConfig(w http.ResponseWriter, r *http.Request) {
-	store := cudyHashStore()
+	store := cudyStore()
 	if store == nil {
 		http.Error(w, "config storage is unavailable", http.StatusServiceUnavailable)
 		return
@@ -1311,26 +1333,33 @@ func handlePutCudyConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "reset_day out of range", http.StatusBadRequest)
 		return
 	}
-	values := make([]interface{}, 0, 4)
-	if body.PlanCapGB != nil {
-		// Zero clears the override so the router default applies again.
-		value := ""
-		if *body.PlanCapGB > 0 {
-			value = strconv.FormatFloat(*body.PlanCapGB, 'f', -1, 64)
-		}
-		values = append(values, "plan_cap_gb", value)
-	}
-	if body.ResetDay != nil {
-		values = append(values, "reset_day", strconv.Itoa(*body.ResetDay))
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if _, err := store.HSet(ctx, cudyConfigKey, values...).Result(); err != nil {
+	values, err := loadCudyConfigValues(ctx, store)
+	if err != nil {
+		log.Printf("cudy config load failed: %v", err)
+		http.Error(w, "config storage is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if body.PlanCapGB != nil {
+		// Zero clears the override so the router default applies again.
+		values["plan_cap_gb"] = *body.PlanCapGB
+	}
+	if body.ResetDay != nil {
+		values["reset_day"] = *body.ResetDay
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		log.Printf("cudy config encode failed: %v", err)
+		http.Error(w, "config storage is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if err := store.Set(ctx, cudyConfigKey, raw, 0).Err(); err != nil {
 		log.Printf("cudy config save failed: %v", err)
 		http.Error(w, "config storage is unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	cfg := loadCudyConfig(ctx, cudyHashStore(), cudyUsageConfigSnapshot())
+	cfg := loadCudyConfig(ctx, store, cudyUsageConfigSnapshot())
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(cfg)
 }

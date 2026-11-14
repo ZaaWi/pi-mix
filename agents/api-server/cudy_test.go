@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -121,37 +124,173 @@ func resetCudyEvents() {
 	resetCudyPendingLeaves()
 }
 
-type fakeHashStore struct {
-	vals map[string]map[string]string
-	fail bool
+type fakeCudyStore struct {
+	vals        map[string]string
+	hashes      map[string]map[string]string
+	expirations map[string]time.Duration
+	calls       []string
+	fail        bool
+	failSet     bool
 }
 
-func newFakeHashStore() *fakeHashStore {
-	return &fakeHashStore{vals: make(map[string]map[string]string)}
+func newFakeCudyStore() *fakeCudyStore {
+	return &fakeCudyStore{
+		vals: make(map[string]string), hashes: make(map[string]map[string]string),
+		expirations: make(map[string]time.Duration),
+	}
 }
 
-func (f *fakeHashStore) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
+func (f *fakeCudyStore) Get(ctx context.Context, key string) *redis.StringCmd {
+	f.calls = append(f.calls, "get "+key)
+	if f.fail {
+		return redis.NewStringResult("", fmt.Errorf("redis denied"))
+	}
+	if _, ok := f.hashes[key]; ok {
+		return redis.NewStringResult("", fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value"))
+	}
+	value, ok := f.vals[key]
+	if !ok {
+		return redis.NewStringResult("", redis.Nil)
+	}
+	return redis.NewStringResult(value, nil)
+}
+
+func (f *fakeCudyStore) Set(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
+	f.calls = append(f.calls, "set "+key)
+	if f.fail || f.failSet {
+		return redis.NewStatusResult("", fmt.Errorf("redis denied"))
+	}
+	switch v := value.(type) {
+	case []byte:
+		f.vals[key] = string(v)
+	case string:
+		f.vals[key] = v
+	default:
+		return redis.NewStatusResult("", fmt.Errorf("unsupported value: %T", value))
+	}
+	delete(f.hashes, key)
+	f.expirations[key] = expiration
+	return redis.NewStatusResult("OK", nil)
+}
+
+func (f *fakeCudyStore) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
+	f.calls = append(f.calls, "hgetall "+key)
 	if f.fail {
 		return redis.NewMapStringStringResult(nil, fmt.Errorf("redis denied"))
 	}
-	vals := f.vals[key]
+	if _, ok := f.vals[key]; ok {
+		return redis.NewMapStringStringResult(nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value"))
+	}
+	vals := f.hashes[key]
 	if vals == nil {
 		vals = map[string]string{}
 	}
 	return redis.NewMapStringStringResult(vals, nil)
 }
 
-func (f *fakeHashStore) HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd {
-	if f.fail {
-		return redis.NewIntResult(0, fmt.Errorf("redis denied"))
+func TestCudyStateMetaJSONPersistence(t *testing.T) {
+	resetCudyEvents()
+	t.Cleanup(resetCudyEvents)
+	store := newFakeCudyStore()
+	want := cudyStateMeta{
+		CurrentCellID: "A", CellSinceTS: 1700000000,
+		CurrentPublicIP: "203.0.113.5", IPSinceTS: 1700000001,
+		LastReconnectTS: 1700000002, LastRebootTS: 1700000003,
 	}
-	if f.vals[key] == nil {
-		f.vals[key] = make(map[string]string)
+	saveCudyStateMeta(context.Background(), store, want)
+	var persisted cudyStateMeta
+	if err := json.Unmarshal([]byte(store.vals[cudyStateMetaKey]), &persisted); err != nil {
+		t.Fatal(err)
 	}
-	for i := 0; i+1 < len(values); i += 2 {
-		f.vals[key][fmt.Sprint(values[i])] = fmt.Sprint(values[i+1])
+	if persisted != want || store.expirations[cudyStateMetaKey] != 14*24*time.Hour {
+		t.Fatalf("unexpected JSON/TTL: %+v, %v", persisted, store.expirations)
 	}
-	return redis.NewIntResult(int64(len(values)/2), nil)
+	hydrateCudyState(context.Background(), store)
+	if got := cudyMetaSnapshot(); got != want {
+		t.Fatalf("hydrated meta = %+v, want %+v", got, want)
+	}
+	if cudyDerived.cellID != want.CurrentCellID || cudyDerived.publicIP != want.CurrentPublicIP {
+		t.Fatalf("state-diff baseline was not hydrated: %+v", cudyDerived)
+	}
+	if wantCalls := []string{"set " + cudyStateMetaKey, "get " + cudyStateMetaKey}; !reflect.DeepEqual(store.calls, wantCalls) {
+		t.Fatalf("commands = %v, want %v", store.calls, wantCalls)
+	}
+}
+
+func TestCudyStateMetaMissingOrInvalidJSON(t *testing.T) {
+	for _, raw := range []string{"", "not JSON", `{"cell_since_ts":123,"ip_since_ts":"invalid"}`} {
+		store := newFakeCudyStore()
+		if raw != "" {
+			store.vals[cudyStateMetaKey] = raw
+		}
+		if got := loadCudyStateMeta(context.Background(), store); got != (cudyStateMeta{}) {
+			t.Fatalf("%q: meta = %+v, want empty", raw, got)
+		}
+	}
+}
+
+// Intercept Redis before any network I/O to inspect the actual pipeline.
+type cudyCommandHook struct {
+	commands []redis.Cmder
+}
+
+func (h *cudyCommandHook) DialHook(next redis.DialHook) redis.DialHook {
+	return func(context.Context, string, string) (net.Conn, error) {
+		return nil, fmt.Errorf("unexpected Redis connection")
+	}
+}
+
+func (h *cudyCommandHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.commands = append(h.commands, cmd)
+		return fmt.Errorf("unexpected non-pipeline command: %s", cmd.Name())
+	}
+}
+
+func (h *cudyCommandHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		h.commands = append(h.commands, cmds...)
+		return nil
+	}
+}
+
+func TestPersistCudyClientSampleUsesPermittedCommands(t *testing.T) {
+	old := historyCache
+	rdb := redis.NewClient(&redis.Options{Addr: "unused:0"})
+	hook := &cudyCommandHook{}
+	rdb.AddHook(hook)
+	historyCache = rdb
+	t.Cleanup(func() {
+		historyCache = old
+		rdb.Close()
+	})
+	sample := clientSample{TS: time.Now().Unix(), Clients: []map[string]interface{}{{"mac": "aa"}}}
+	before := time.Now().Unix() - cudyClientWindow
+	persistCudyClientSample(sample)
+	after := time.Now().Unix() - cudyClientWindow
+	var names []string
+	for _, cmd := range hook.commands {
+		names = append(names, cmd.Name())
+	}
+	if want := []string{"zadd", "zremrangebyscore"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("commands = %v, want %v (no HSET or ZREMRANGEBYRANK)", names, want)
+	}
+	args := hook.commands[0].Args()
+	var got clientSample
+	if err := json.Unmarshal([]byte(fmt.Sprint(args[3])), &got); err != nil {
+		t.Fatal(err)
+	}
+	if args[1] != cudyClientsKey || args[2] != float64(sample.TS) || !reflect.DeepEqual(got, sample) {
+		t.Fatalf("unexpected ZADD: %v", args)
+	}
+	args = hook.commands[1].Args()
+	cutoff, err := strconv.ParseInt(fmt.Sprint(args[3]), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args[1] != cudyClientsKey || args[2] != "-inf" || cutoff < before || cutoff > after {
+		t.Fatalf("unexpected retention trim: %v", args)
+	}
 }
 
 func eventKinds(events []cudyEvent) []string {
@@ -615,7 +754,7 @@ func TestCudyConfigGetFallsBackToRouter(t *testing.T) {
 func TestCudyConfigPutAndGet(t *testing.T) {
 	resetCudyState()
 	defer resetCudyState()
-	store := newFakeHashStore()
+	store := newFakeCudyStore()
 	cudyStoreOverride = store
 	defer func() { cudyStoreOverride = nil }()
 
@@ -632,8 +771,12 @@ func TestCudyConfigPutAndGet(t *testing.T) {
 	if cfg.Source != "redis" || cfg.PlanCapGB != 50 || cfg.ResetDay != 7 {
 		t.Fatalf("unexpected saved config: %+v", cfg)
 	}
-	if store.vals[cudyConfigKey]["plan_cap_gb"] != "50" || store.vals[cudyConfigKey]["reset_day"] != "7" {
-		t.Fatalf("config not persisted: %v", store.vals[cudyConfigKey])
+	var saved map[string]interface{}
+	if err := json.Unmarshal([]byte(store.vals[cudyConfigKey]), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved["plan_cap_gb"] != float64(50) || saved["reset_day"] != float64(7) || store.expirations[cudyConfigKey] != 0 {
+		t.Fatalf("unexpected persisted JSON/TTL: %v, %v", saved, store.expirations)
 	}
 
 	// Redis values win over a different router config.
@@ -656,13 +799,21 @@ func TestCudyConfigPutAndGet(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Source != "router" || cfg.PlanCapGB != 10 {
+	if cfg.Source != "router" || cfg.PlanCapGB != 10 || cfg.ResetDay != 7 {
 		t.Fatalf("clear did not fall back: %+v", cfg)
+	}
+	wantCalls := []string{
+		"get " + cudyConfigKey, "set " + cudyConfigKey, "get " + cudyConfigKey,
+		"get " + cudyConfigKey,
+		"get " + cudyConfigKey, "set " + cudyConfigKey, "get " + cudyConfigKey,
+	}
+	if !reflect.DeepEqual(store.calls, wantCalls) {
+		t.Fatalf("commands = %v, want %v", store.calls, wantCalls)
 	}
 }
 
 func TestCudyConfigPutRejectsInvalid(t *testing.T) {
-	store := newFakeHashStore()
+	store := newFakeCudyStore()
 	cudyStoreOverride = store
 	defer func() { cudyStoreOverride = nil }()
 
@@ -680,6 +831,89 @@ func TestCudyConfigPutRejectsInvalid(t *testing.T) {
 		if rec.Code != 400 {
 			t.Fatalf("%s: status = %d, want 400", body, rec.Code)
 		}
+	}
+	if len(store.calls) != 0 {
+		t.Fatalf("invalid requests accessed Redis: %v", store.calls)
+	}
+}
+
+func TestCudyConfigLegacyHashMigration(t *testing.T) {
+	resetCudyState()
+	t.Cleanup(resetCudyState)
+	store := newFakeCudyStore()
+	store.hashes[cudyConfigKey] = map[string]string{"plan_cap_gb": "50", "reset_day": "7"}
+	cudyStoreOverride = store
+	t.Cleanup(func() { cudyStoreOverride = nil })
+	rec := httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("GET", "/api/cudy/config", nil))
+	var cfg cudyConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 200 || cfg.PlanCapGB != 50 || cfg.ResetDay != 7 || cfg.Source != "redis" {
+		t.Fatalf("legacy config not loaded: %d %+v", rec.Code, cfg)
+	}
+	rec = httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"reset_day":15}`)))
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 200 || cfg.PlanCapGB != 50 || cfg.ResetDay != 15 {
+		t.Fatalf("partial update lost legacy fields: %d %+v", rec.Code, cfg)
+	}
+	if !json.Valid([]byte(store.vals[cudyConfigKey])) || store.hashes[cudyConfigKey] != nil || store.expirations[cudyConfigKey] != 0 {
+		t.Fatalf("legacy hash was not replaced with persistent JSON: %+v", store)
+	}
+	wantCalls := []string{
+		"get " + cudyConfigKey, "hgetall " + cudyConfigKey,
+		"get " + cudyConfigKey, "hgetall " + cudyConfigKey,
+		"set " + cudyConfigKey, "get " + cudyConfigKey,
+	}
+	if !reflect.DeepEqual(store.calls, wantCalls) {
+		t.Fatalf("commands = %v, want %v", store.calls, wantCalls)
+	}
+}
+
+func TestCudyConfigPutPreservesOmittedCap(t *testing.T) {
+	store := newFakeCudyStore()
+	store.vals[cudyConfigKey] = `{"plan_cap_gb":50,"reset_day":7}`
+	cudyStoreOverride = store
+	t.Cleanup(func() { cudyStoreOverride = nil })
+	rec := httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"reset_day":15}`)))
+	var saved map[string]interface{}
+	if err := json.Unmarshal([]byte(store.vals[cudyConfigKey]), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 200 || saved["plan_cap_gb"] != float64(50) || saved["reset_day"] != float64(15) {
+		t.Fatalf("partial update lost fields: %d %v", rec.Code, saved)
+	}
+}
+
+func TestCudyConfigPutStoreFailure(t *testing.T) {
+	for _, failure := range []string{"get", "set", "invalid JSON"} {
+		t.Run(failure, func(t *testing.T) {
+			store := newFakeCudyStore()
+			original := `{"plan_cap_gb":50,"reset_day":7}`
+			if failure == "invalid JSON" {
+				original = "not JSON"
+			}
+			store.vals[cudyConfigKey] = original
+			store.fail = failure == "get"
+			store.failSet = failure == "set"
+			cudyStoreOverride = store
+			t.Cleanup(func() { cudyStoreOverride = nil })
+			rec := httptest.NewRecorder()
+			handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"reset_day":15}`)))
+			if rec.Code != 503 || store.vals[cudyConfigKey] != original {
+				t.Fatalf("failed update changed saved config: %d %+v", rec.Code, store)
+			}
+			for _, call := range store.calls {
+				if strings.HasPrefix(call, "hgetall ") {
+					t.Fatalf("non-hash failure fell back to HGETALL: %v", store.calls)
+				}
+			}
+		})
 	}
 }
 
