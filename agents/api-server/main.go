@@ -124,7 +124,7 @@ var (
 
 func main() {
 	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
-		historyCache = redis.NewClient(&redis.Options{Addr: addr, Username: os.Getenv("REDIS_USERNAME"), Password: os.Getenv("REDIS_PASSWORD"), Protocol: 2, DialTimeout: 300 * time.Millisecond, ReadTimeout: 300 * time.Millisecond, WriteTimeout: 300 * time.Millisecond, PoolTimeout: 300 * time.Millisecond, MaxRetries: -1, PoolSize: 4, ContextTimeoutEnabled: true, DisableIdentity: true})
+		historyCache = redis.NewClient(&redis.Options{Addr: addr, Username: os.Getenv("REDIS_USERNAME"), Password: os.Getenv("REDIS_PASSWORD"), Protocol: 2, DialTimeout: 1000 * time.Millisecond, ReadTimeout: 2000 * time.Millisecond, WriteTimeout: 1000 * time.Millisecond, PoolTimeout: 300 * time.Millisecond, MaxRetries: 1, PoolSize: 4, ContextTimeoutEnabled: true, DisableIdentity: true})
 		defer historyCache.Close()
 	}
 	// Hydrate the durable Cudy state (cell/IP/reconnect timers, client history)
@@ -448,16 +448,16 @@ func resolveHistoryMode(ctx context.Context, rdb *redis.Client, metricName strin
 	chosen := pickSeries(endN - startN)
 	order := []string{chosen}
 	for _, s := range []string{"1h", "15m", "raw"} {
-		if s != chosen {
+		if s != chosen && (s != "raw" || endN-startN <= rawRetentionSecs) {
 			order = append(order, s)
 		}
 	}
-	fatal := false
+	var queryErr error
 	for _, series := range order {
 		p, qerr := seriesPointsMode(ctx, rdb, series, metricName, startN, endN, mode)
 		if qerr != nil {
 			log.Printf("history: redis %s: %v", series, qerr)
-			fatal = true
+			queryErr = fmt.Errorf("redis %s history: %w", series, qerr)
 			continue
 		}
 		if len(p) == 0 {
@@ -465,10 +465,7 @@ func resolveHistoryMode(ctx context.Context, rdb *redis.Client, metricName strin
 		}
 		return p, series, nil
 	}
-	if fatal {
-		return nil, "", fmt.Errorf("redis unavailable")
-	}
-	return nil, "", nil
+	return nil, "", queryErr
 }
 
 func seriesPoints(ctx context.Context, rdb *redis.Client, series, metricName string, startN, endN int64) ([]point, error) {

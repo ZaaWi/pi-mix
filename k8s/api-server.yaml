@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: api-server
-        image: mhmdzawi/pi-mix-api-server:29ae7d0ec1dbe9629fd1f9193441ff42781a33a8
+        image: docker.io/mhmdzawi/pi-mix-api-server:20261201-quotafix
         imagePullPolicy: IfNotPresent
         env:
         - name: MQTT_BROKER

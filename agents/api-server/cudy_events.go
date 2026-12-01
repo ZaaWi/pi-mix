@@ -1031,7 +1031,14 @@ func cudyBurnSummary(ctx context.Context, rdb *redis.Client, start, end int64) m
 	// Counters must use the bucket's last value; averaging a cumulative counter
 	// would understate the delta between buckets.
 	points, source, err := resolveHistoryMode(ctx, rdb, "cudy_total_bytes", start, end, "last")
-	if err != nil || len(points) < 2 {
+	if err != nil {
+		return out
+	}
+	if source == "raw" && end-start > rawRetentionSecs || len(points) > 0 && points[0].ts-start > 7200 {
+		out["reason"] = "insufficient_history_coverage"
+		return out
+	}
+	if len(points) < 2 {
 		return out
 	}
 	first, last := points[0], points[len(points)-1]
