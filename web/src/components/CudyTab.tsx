@@ -14,6 +14,7 @@ import { CudyCorrelation } from './CudyCorrelation';
 import { CudyRadioPanel } from './CudyRadioPanel';
 import { CudyTimeline } from './CudyTimeline';
 import { CudyUsagePanel } from './CudyUsagePanel';
+import { CudyDeviceUsagePanel } from './CudyDeviceUsagePanel';
 import { CudyEvent, CudyEventSummary, CudyInterfaceStats, CudyState } from '../types';
 import { fmtBytes, fmtCount, fmtDuration, fmtRate } from '../lib/cudy';
 
@@ -238,6 +239,7 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
         simSlot={usageConfig.sim_slot}
       />
       <CudyUsagePanel usage={usage} config={usageConfig} cellular={cellular} />
+      <CudyDeviceUsagePanel />
       <CudyClientsPanel clients={clients} totalClients={clientTotal} truncated={clientsState?.truncated} />
       <CudyCorrelation />
       <CudyTimeline events={events} cellular={cellular} summary={eventSummary} />

@@ -43,7 +43,6 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
-	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -504,6 +503,7 @@ func trimAll(ctx context.Context, rdb *redis.Client, now time.Time, cfg config) 
 	}
 	pipe := rdb.Pipeline()
 	base := now.Unix()
+	pipe.ZRemRangeByScore(ctx, deviceUsageKey, "-inf", "("+strconv.FormatInt(now.Add(-deviceUsageRetention).Unix(), 10))
 	for _, series := range plainKeys {
 		cutoff := strconv.FormatInt(base-cutoffs[series], 10)
 		for _, m := range metrics {
@@ -521,6 +521,15 @@ func ensureBackfill(ctx context.Context, rdb *redis.Client, db *sql.DB, cfg conf
 	ok, err := rdb.Exists(ctx, markerKey).Result()
 	if err != nil {
 		return fmt.Errorf("redis exists: %w", err)
+	}
+	deviceReady, err := rdb.Exists(ctx, deviceUsageCursorKey).Result()
+	if err != nil {
+		return fmt.Errorf("device usage backfill marker: %w", err)
+	}
+	if ok == 0 || deviceReady == 0 {
+		if err := backfillDeviceUsage(ctx, db, rdb, time.Now()); err != nil {
+			return fmt.Errorf("backfill device usage: %w", err)
+		}
 	}
 	if ok == 1 {
 		return nil
@@ -597,6 +606,9 @@ ORDER BY metric, ts ASC`, interval, int(days))
 // closed hour (4x15m + 1h rows) to PostgreSQL. Failures keep the dirty mark so
 // the next maintenance pass retries.
 func rollupClosedHours(ctx context.Context, rdb *redis.Client, db *sql.DB, now time.Time) {
+	if err := rollupDeviceUsage(ctx, rdb, db, now); err != nil {
+		log.Printf("rollup cudy device usage: %v", err)
+	}
 	cutoff := now.Add(-15 * time.Minute).Unix()
 	for _, metric := range metrics {
 		fields, err := rdb.HGetAll(ctx, dirtyKey(metric)).Result()
@@ -788,10 +800,11 @@ func runMaintenance(ctx context.Context, rdb *redis.Client, db *sql.DB, cfg conf
 func main() {
 	cfg := defaultConfig()
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     env("REDIS_ADDR", "redis.database.svc.cluster.local:6379"),
-		Username: os.Getenv("REDIS_USERNAME"),
-		Password: os.Getenv("REDIS_PASSWORD"),
-		Protocol: 2,
+		Addr:            env("REDIS_ADDR", "redis.database.svc.cluster.local:6379"),
+		Username:        os.Getenv("REDIS_USERNAME"),
+		Password:        os.Getenv("REDIS_PASSWORD"),
+		Protocol:        2,
+		DisableIdentity: true,
 	})
 	defer rdb.Close()
 

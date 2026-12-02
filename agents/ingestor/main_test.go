@@ -201,7 +201,7 @@ func TestAggAvgAndAdd(t *testing.T) {
 	}
 }
 
-func mustJSON(t *testing.T, in map[string]any) []byte {
+func mustJSON(t *testing.T, in any) []byte {
 	t.Helper()
 	b, err := json.Marshal(in)
 	if err != nil {

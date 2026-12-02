@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: api-server
-        image: docker.io/mhmdzawi/pi-mix-api-server:20261201-quotafix
+        image: docker.io/mhmdzawi/pi-mix-api-server:local-device-usage-20261202
         imagePullPolicy: IfNotPresent
         env:
         - name: MQTT_BROKER
@@ -32,6 +32,8 @@ spec:
             secretKeyRef:
               name: pi-mix-mqtt
               key: password
+        - name: CUDY_BILLING_TZ
+          value: Africa/Tripoli
         - name: REDIS_ADDR
           value: redis.database.svc.cluster.local:6379
         - name: REDIS_USERNAME

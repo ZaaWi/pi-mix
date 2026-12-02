@@ -1074,3 +1074,19 @@ h1, h2, h3, h4 {
     font-size: 0.7rem;
   }
 }
+
+.cudy-device-connection {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+  color: #cbd5e1;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.cudy-device-connection.is-online {
+  border-color: rgba(52, 211, 153, 0.32);
+  background: rgba(52, 211, 153, 0.09);
+  color: #6ee7b7;
+}

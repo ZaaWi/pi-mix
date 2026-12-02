@@ -28,7 +28,9 @@ jobs:
       TEST_REDIS_ADDR: localhost:6379
     steps:
       - uses: actions/checkout@v4
-      - run: psql "$TEST_PG_DSN" -v ON_ERROR_STOP=1 -f agents/ingestor/migrations/000_sensor_schema.sql -f agents/ingestor/migrations/001_reliable_ingestion.sql
+      - run: |
+          psql "$TEST_PG_DSN" -v ON_ERROR_STOP=1 -c 'CREATE ROLE pi_mix_writer'
+          psql "$TEST_PG_DSN" -v ON_ERROR_STOP=1 -f agents/ingestor/migrations/000_sensor_schema.sql -f agents/ingestor/migrations/001_reliable_ingestion.sql -f agents/ingestor/migrations/002_cudy_device_usage.sql
       - uses: actions/setup-go@v5
         with:
           go-version-file: agents/ingestor/go.mod

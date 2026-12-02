@@ -938,3 +938,49 @@ func TestHandleHistoryRejectsInvalidAgg(t *testing.T) {
 		t.Fatalf("expected 400 for invalid agg, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCudyDeviceUsageSummary(t *testing.T) {
+	const gib = int64(1 << 30)
+	const mac = "AA:BB:CC:DD:EE:FF"
+	now := time.Date(2026, 12, 2, 3, 20, 0, 0, time.UTC)
+	today := now.Truncate(24 * time.Hour).Unix()
+	bucket := func(ts, wan, device int64) string {
+		return fmt.Sprintf(`{"bucket_ts":%d,"wan_bytes":%d,"devices":[{"mac":%q,"hostname":"old","reconciled_bytes":%d},{"mac":"UNATTRIBUTED","reconciled_bytes":%d}]}`, ts, wan, mac, device, wan-device)
+	}
+	members := []string{
+		bucket(today-3600, 4*gib, 2*gib),
+		bucket(today, 2*gib, gib),
+		bucket(today+3600, 2*gib, gib),
+		bucket(today+7200, 4*gib, 2*gib),
+		bucket(today+10800, 8*gib, 4*gib), // Still open.
+	}
+	clients := map[string]interface{}{
+		"ts": float64(now.Unix()),
+		"clients": []interface{}{map[string]interface{}{
+			"mac": "aa-bb-cc-dd-ee-ff", "hostname": "new", "ip": "192.0.2.2", "conn_type": "Wired",
+		}},
+	}
+	out := summarizeCudyDeviceUsage(members, clients, now, today+3600, 7)
+	if out.WANBytes != 6*gib || out.TotalReconciledBytes != out.WANBytes || out.CycleHours != 2 || out.TodayHours != 3 || out.BurnHours != 4 || len(out.Devices) != 2 {
+		t.Fatalf("unexpected household summary: %+v", out)
+	}
+	device := out.Devices[0]
+	if device.MAC != mac || device.Hostname != "new" || device.ConnType != "Wired" || device.IP != "192.0.2.2" || !device.Online {
+		t.Fatalf("missing live enrichment: %+v", device)
+	}
+	if device.TodayGB != 4 || device.CycleGB != 3 || device.WANSharePct != 50 || *device.BurnRateGBDay != 36 {
+		t.Fatalf("unexpected usage for %s: %+v", mac, device)
+	}
+	if *device.RecentMBPerHour["last_1h"] != 2048 || *device.RecentMBPerHour["last_3h"] != 4096.0/3 {
+		t.Fatalf("unexpected recent rates: %v", device.RecentMBPerHour)
+	}
+}
+
+func TestCudyCycleStartClampsToMonthInBillingZone(t *testing.T) {
+	loc := time.FixedZone("Tripoli", 2*60*60)
+	now := time.Date(2026, 3, 1, 0, 10, 0, 0, loc)
+	want := time.Date(2026, 2, 28, 0, 0, 0, 0, loc)
+	if got := cudyCycleStart(now, 31); !got.Equal(want) {
+		t.Fatalf("cycle start = %v, want %v", got, want)
+	}
+}

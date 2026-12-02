@@ -22,3 +22,26 @@ data:
     \ interval, ts)\n);\n\nCREATE INDEX IF NOT EXISTS idx_pi_sensor_data_ts\n  ON\
     \ pi_sensor_data (ts);\n\nCREATE INDEX IF NOT EXISTS idx_pi_sensor_data_lookup\n\
     \  ON pi_sensor_data (sensor, metric, interval, ts DESC);"
+
+  002_cudy_device_usage.sql: |
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS cudy_device_usage_hourly (
+      bucket_ts BIGINT NOT NULL,
+      mac TEXT NOT NULL,
+      hostname TEXT NOT NULL DEFAULT '',
+      conn_type TEXT NOT NULL DEFAULT '',
+      raw_bytes BIGINT NOT NULL DEFAULT 0,
+      reconciled_bytes BIGINT NOT NULL DEFAULT 0,
+      wan_bytes BIGINT NOT NULL DEFAULT 0,
+      sample_count INTEGER NOT NULL DEFAULT 0,
+      inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (bucket_ts, mac)
+    );
+
+    ALTER TABLE cudy_device_usage_hourly OWNER TO pi_mix_writer;
+
+    CREATE INDEX IF NOT EXISTS idx_cudy_device_usage_mac_bucket
+      ON cudy_device_usage_hourly (mac, bucket_ts);
+
+    COMMIT;

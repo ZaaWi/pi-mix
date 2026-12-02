@@ -176,6 +176,7 @@ func main() {
 	http.HandleFunc("/api/cudy/events", handleCudyEvents)
 	http.HandleFunc("/api/cudy/clients/history", handleCudyClientsHistory)
 	http.HandleFunc("/api/cudy/usage", handleCudyUsage)
+	http.HandleFunc("/api/cudy/devices/usage", handleCudyDeviceUsage)
 	http.HandleFunc("/api/cudy/config", handleCudyConfig)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	http.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {

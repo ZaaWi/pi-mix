@@ -7,12 +7,15 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -22,6 +25,7 @@ import (
 const (
 	cudyStateMetaKey     = "pi-mix:cudy:state_meta"
 	cudyClientsKey       = "pi-mix:cudy:clients"
+	cudyDeviceUsageKey   = "pi-mix:cudy:device_usage:1h"
 	cudyConfigKey        = "pi-mix:cudy:config"
 	cudyClientLeaveDelay = int64(10 * 60)
 )
@@ -723,7 +727,7 @@ func clientSampleFromState(body map[string]interface{}) (clientSample, bool) {
 		return clientSample{}, false
 	}
 	sample := clientSample{TS: ts, Clients: make([]map[string]interface{}, 0, len(raw))}
-	fields := []string{"hostname", "conn_type", "ip", "mac", "up_kbps", "down_kbps", "signal", "online_seconds", "internet"}
+	fields := []string{"hostname", "conn_type", "ip", "mac", "up_kbps", "down_kbps", "signal", "online", "online_seconds", "internet"}
 	for _, item := range raw {
 		src, ok := item.(map[string]interface{})
 		if !ok {
@@ -1369,4 +1373,244 @@ func handlePutCudyConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := loadCudyConfig(ctx, store, cudyUsageConfigSnapshot())
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(cfg)
+}
+
+const cudyDeviceHour = int64(3600)
+
+var cudyBillingLocation = func() *time.Location {
+	name := os.Getenv("CUDY_BILLING_TZ")
+	if name == "" {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		log.Printf("invalid CUDY_BILLING_TZ %q: %v", name, err)
+		return time.UTC
+	}
+	return loc
+}()
+
+type cudyDeviceBucket struct {
+	BucketTS int64 `json:"bucket_ts"`
+	WANBytes int64 `json:"wan_bytes"`
+	Devices  []struct {
+		MAC             string `json:"mac"`
+		Hostname        string `json:"hostname"`
+		ConnType        string `json:"conn_type"`
+		ReconciledBytes int64  `json:"reconciled_bytes"`
+	} `json:"devices"`
+}
+
+type cudyDeviceUsage struct {
+	MAC              string              `json:"mac"`
+	Hostname         string              `json:"hostname"`
+	IP               string              `json:"ip"`
+	ConnType         string              `json:"conn_type"`
+	Online           bool                `json:"online"`
+	CycleBytes       int64               `json:"cycle_bytes"`
+	CycleGB          float64             `json:"cycle_gb"`
+	TodayBytes       int64               `json:"today_bytes"`
+	TodayGB          float64             `json:"today_gb"`
+	BurnRateGBDay    *float64            `json:"burn_rate_gb_day"`
+	RecentMBPerHour  map[string]*float64 `json:"recent_mb_per_hour"`
+	WANSharePct      float64             `json:"wan_share_pct"`
+	burnBytes        int64
+	recent1, recent3 int64
+}
+
+type cudyDeviceUsageResponse struct {
+	Since                int64             `json:"since"`
+	TodaySince           int64             `json:"today_since"`
+	BurnDays             int               `json:"burn_days"`
+	CycleHours           int               `json:"cycle_hours"`
+	TodayHours           int               `json:"today_hours"`
+	BurnHours            int               `json:"burn_hours"`
+	LatestBucketTS       int64             `json:"latest_bucket_ts"`
+	TotalReconciledBytes int64             `json:"total_reconciled_bytes"`
+	WANBytes             int64             `json:"wan_bytes"`
+	Devices              []cudyDeviceUsage `json:"devices"`
+}
+
+func cudyCycleStart(now time.Time, day int) time.Time {
+	inMonth := func(month time.Month) time.Time {
+		lastDay := time.Date(now.Year(), month+1, 0, 0, 0, 0, 0, now.Location()).Day()
+		return time.Date(now.Year(), month, min(day, lastDay), 0, 0, 0, 0, now.Location())
+	}
+	start := inMonth(now.Month())
+	if start.After(now) {
+		return inMonth(now.Month() - 1)
+	}
+	return start
+}
+
+func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, now time.Time, since int64, days int) cudyDeviceUsageResponse {
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	end := now.Add(-15 * time.Minute).Truncate(time.Hour).Unix()
+	burnStart := end - int64(days)*24*cudyDeviceHour
+	resp := cudyDeviceUsageResponse{Since: since, TodaySince: today, BurnDays: days, Devices: []cudyDeviceUsage{}}
+	devices := make(map[string]*cudyDeviceUsage)
+	deviceFor := func(mac string) *cudyDeviceUsage {
+		device := devices[mac]
+		if device == nil {
+			device = &cudyDeviceUsage{MAC: mac}
+			devices[mac] = device
+		}
+		return device
+	}
+
+	// The ZSET is ordered by hour and contains one member per bucket. Each
+	// hour contributes WAN bytes once, regardless of the device count.
+	var recentHours1, recentHours3 int
+	for _, member := range members {
+		var bucket cudyDeviceBucket
+		if err := json.Unmarshal([]byte(member), &bucket); err != nil || bucket.BucketTS <= resp.LatestBucketTS || bucket.BucketTS >= end {
+			continue
+		}
+		ts := bucket.BucketTS
+		resp.LatestBucketTS = ts
+		if ts >= since {
+			resp.CycleHours++
+			resp.WANBytes += bucket.WANBytes
+		}
+		if ts >= today {
+			resp.TodayHours++
+		}
+		if ts >= burnStart {
+			resp.BurnHours++
+		}
+		if ts >= end-cudyDeviceHour {
+			recentHours1++
+		}
+		if ts >= end-3*cudyDeviceHour {
+			recentHours3++
+		}
+		for _, row := range bucket.Devices {
+			device := deviceFor(row.MAC)
+			if row.Hostname != "" {
+				device.Hostname = row.Hostname
+			}
+			if row.ConnType != "" {
+				device.ConnType = row.ConnType
+			}
+			if ts >= since {
+				device.CycleBytes += row.ReconciledBytes
+				resp.TotalReconciledBytes += row.ReconciledBytes
+			}
+			if ts >= today {
+				device.TodayBytes += row.ReconciledBytes
+			}
+			if ts >= burnStart {
+				device.burnBytes += row.ReconciledBytes
+			}
+			if ts >= end-cudyDeviceHour {
+				device.recent1 += row.ReconciledBytes
+			}
+			if ts >= end-3*cudyDeviceHour {
+				device.recent3 += row.ReconciledBytes
+			}
+		}
+	}
+
+	if live, ok := clientSampleFromState(clients); ok {
+		fresh := now.Unix()-live.TS <= 180
+		for _, row := range live.Clients {
+			raw, _ := row["mac"].(string)
+			mac, err := net.ParseMAC(strings.TrimSpace(raw))
+			if err != nil || len(mac) != 6 {
+				continue
+			}
+			device := deviceFor(strings.ToUpper(mac.String()))
+			device.IP, _ = row["ip"].(string)
+			online, known := row["online"].(bool)
+			device.Online = fresh && (!known || online)
+			if value, _ := row["hostname"].(string); value != "" {
+				device.Hostname = value
+			}
+			if value, _ := row["conn_type"].(string); value != "" {
+				device.ConnType = value
+			}
+		}
+	}
+	rate := func(bytes int64, hours int, units float64) *float64 {
+		if hours == 0 {
+			return nil
+		}
+		value := float64(bytes) / (float64(hours) * units)
+		return &value
+	}
+	for _, device := range devices {
+		device.CycleGB = float64(device.CycleBytes) / (1 << 30)
+		device.TodayGB = float64(device.TodayBytes) / (1 << 30)
+		device.BurnRateGBDay = rate(device.burnBytes, resp.BurnHours, float64(1<<30)/24)
+		device.RecentMBPerHour = map[string]*float64{
+			"last_1h": rate(device.recent1, recentHours1, 1<<20),
+			"last_3h": rate(device.recent3, recentHours3, 1<<20),
+		}
+		if resp.WANBytes > 0 {
+			device.WANSharePct = float64(device.CycleBytes) * 100 / float64(resp.WANBytes)
+		}
+		resp.Devices = append(resp.Devices, *device)
+	}
+	sort.Slice(resp.Devices, func(i, j int) bool {
+		a, b := resp.Devices[i], resp.Devices[j]
+		if a.CycleBytes != b.CycleBytes {
+			return a.CycleBytes > b.CycleBytes
+		}
+		return a.MAC < b.MAC
+	})
+	return resp
+}
+
+func handleCudyDeviceUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	now := time.Now().In(cudyBillingLocation)
+	days := 7
+	if value := r.URL.Query().Get("days"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 90 {
+			http.Error(w, "days must be between 1 and 90", http.StatusBadRequest)
+			return
+		}
+		days = n
+	}
+	var since int64
+	if value := r.URL.Query().Get("since"); value != "" {
+		ts, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || ts <= 0 || ts > now.Unix() {
+			http.Error(w, "invalid since timestamp", http.StatusBadRequest)
+			return
+		}
+		since = ts
+	}
+	if historyCache == nil {
+		http.Error(w, "device usage history unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if since == 0 {
+		cfg := loadCudyConfig(ctx, cudyStore(), cudyUsageConfigSnapshot())
+		since = cudyCycleStart(now, cfg.ResetDay).Unix()
+	}
+	end := now.Add(-15 * time.Minute).Truncate(time.Hour).Unix()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	start := max(min(since, today, end-int64(days)*24*cudyDeviceHour), now.Add(-90*24*time.Hour).Unix())
+	members, err := historyCache.ZRangeByScore(ctx, cudyDeviceUsageKey, &redis.ZRangeBy{
+		Min: strconv.FormatInt(start, 10),
+		Max: "(" + strconv.FormatInt(end, 10),
+	}).Result()
+	if err != nil {
+		log.Printf("cudy device usage read: %v", err)
+		http.Error(w, "device usage history unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	cudyMu.RLock()
+	clients := cudyAreas["clients"]
+	cudyMu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(summarizeCudyDeviceUsage(members, clients, now, since, days))
 }
