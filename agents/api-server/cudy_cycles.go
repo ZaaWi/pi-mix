@@ -42,13 +42,13 @@ func loadCudyLedger(ctx context.Context, store redisCudyStore) (*cudyLedger, err
 	if err = json.Unmarshal([]byte(raw), &doc); err != nil {
 		return nil, err
 	}
-	if doc.Version <= 0 || len(doc.Payload.Cycles) == 0 {
+	if doc.Version <= 0 || doc.Payload.Cycles == nil {
 		return nil, errors.New("invalid Cudy cycle ledger")
 	}
 	for i, cycle := range doc.Payload.Cycles {
 		if cycle.StartTS <= 0 || cycle.AllowanceBytes <= 0 ||
-			(i == 0 && cycle.EndTS != nil) ||
-			(i > 0 && (cycle.EndTS == nil || *cycle.EndTS <= cycle.StartTS || *cycle.EndTS > doc.Payload.Cycles[i-1].StartTS)) {
+			(cycle.EndTS != nil && *cycle.EndTS <= cycle.StartTS) ||
+			(i > 0 && (cycle.EndTS == nil || *cycle.EndTS > doc.Payload.Cycles[i-1].StartTS)) {
 			return nil, errors.New("invalid Cudy cycle boundaries")
 		}
 	}
@@ -69,18 +69,25 @@ func requestCudyCycle(w http.ResponseWriter, r *http.Request, ctx context.Contex
 		http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
 		return nil, false
 	}
+	if id == "" {
+		return doc.active(), true
+	}
 	if doc != nil {
 		for i := range doc.Payload.Cycles {
-			if id == "" || id == doc.Payload.Cycles[i].ID {
+			if id == doc.Payload.Cycles[i].ID {
 				return &doc.Payload.Cycles[i], true
 			}
 		}
 	}
-	if id != "" {
-		http.Error(w, "billing cycle not found", http.StatusNotFound)
-		return nil, false
+	http.Error(w, "billing cycle not found", http.StatusNotFound)
+	return nil, false
+}
+
+func (doc *cudyLedger) active() *cudyActiveCycle {
+	if doc != nil && len(doc.Payload.Cycles) > 0 && doc.Payload.Cycles[0].EndTS == nil {
+		return &doc.Payload.Cycles[0]
 	}
-	return nil, true
+	return nil
 }
 
 type cudyHistoryReader interface {
@@ -360,8 +367,12 @@ func handleCudyCycles(w http.ResponseWriter, r *http.Request) {
 		}
 		cycles = append(cycles, view)
 	}
+	var active *cycleView
+	if ledger.active() != nil {
+		active = &cycles[0]
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"version": ledger.Version, "active_cycle": cycles[0], "cycles": cycles})
+	json.NewEncoder(w).Encode(map[string]any{"version": ledger.Version, "active_cycle": active, "cycles": cycles})
 }
 
 func cudyDeviceMembers(ctx context.Context, cache cudyHistoryReader, start, end int64) ([]string, error) {

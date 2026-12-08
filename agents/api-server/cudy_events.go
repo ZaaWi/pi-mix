@@ -1252,10 +1252,7 @@ type cudyActiveCycle struct {
 
 func loadActiveCudyCycle(ctx context.Context, store redisCudyStore) (*cudyActiveCycle, error) {
 	doc, err := loadCudyLedger(ctx, store)
-	if doc == nil || err != nil {
-		return nil, err
-	}
-	return &doc.Payload.Cycles[0], nil
+	return doc.active(), err
 }
 
 type cudyConfigResponse struct {

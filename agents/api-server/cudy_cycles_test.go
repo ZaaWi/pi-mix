@@ -217,3 +217,38 @@ func TestCudyDailyUsageLeavesMultiDayTelemetryGapUnallocated(t *testing.T) {
 		t.Fatalf("gap distribution: %+v", result)
 	}
 }
+
+func TestCudyLedgerWithoutActiveCycle(t *testing.T) {
+	now := time.Now().Unix()
+	// Use an expired historical cycle to verify the stored summary works
+	// without trying to reconstruct telemetry that is no longer retained.
+	start := now - 100*cudyDay
+	end := start + cudyDay
+	store := newFakeCudyStore()
+	cudyStoreOverride, cudyHistoryOverride = store, cudyTestHistory{}
+	t.Cleanup(func() { cudyStoreOverride, cudyHistoryOverride = nil, nil })
+	closed := fmt.Sprintf(`{"id":"closed","start_ts":%d,"end_ts":%d,"allowance_bytes":2000,"closed_used_bytes":300,"closed_source":"1h"}`, start, end)
+	for _, cycles := range []string{closed, ""} {
+		store.vals[cudyCyclesKey] = fmt.Sprintf(`{"version":5,"payload":{"cycles":[%s]}}`, cycles)
+		active, err := loadActiveCudyCycle(context.Background(), store)
+		if err != nil || active != nil {
+			t.Fatalf("unexpected active cycle %+v (%v)", active, err)
+		}
+		rec := httptest.NewRecorder()
+		handleCudyCycles(rec, httptest.NewRequest(http.MethodGet, "/api/cudy/cycles", nil))
+		var view struct {
+			Active *cudyCycleUsage  `json:"active_cycle"`
+			Cycles []cudyCycleUsage `json:"cycles"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || rec.Code != http.StatusOK || view.Active != nil || view.Cycles == nil {
+			t.Fatalf("unexpected ledger response: %d %s (%v)", rec.Code, rec.Body, err)
+		}
+		if cycles != "" && (len(view.Cycles) != 1 || view.Cycles[0].UsedBytes == nil || *view.Cycles[0].UsedBytes != 300) {
+			t.Fatalf("historical summary was lost: %s", rec.Body)
+		}
+		cycle, ok := requestCudyCycle(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/cudy/usage", nil), context.Background())
+		if !ok || cycle != nil {
+			t.Fatalf("implicit selection returned a historical cycle: %+v", cycle)
+		}
+	}
+}
