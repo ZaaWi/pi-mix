@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: api-server
-        image: docker.io/mhmdzawi/pi-mix-api-server:local-device-usage-20261202
+        image: docker.io/mhmdzawi/pi-mix-api-server:20261208-cycles
         imagePullPolicy: IfNotPresent
         env:
         - name: MQTT_BROKER

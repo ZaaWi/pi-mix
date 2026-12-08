@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -27,6 +28,7 @@ const (
 	cudyClientsKey       = "pi-mix:cudy:clients"
 	cudyDeviceUsageKey   = "pi-mix:cudy:device_usage:1h"
 	cudyConfigKey        = "pi-mix:cudy:config"
+	cudyCyclesKey        = "pi-mix:cudy:cycles"
 	cudyClientLeaveDelay = int64(10 * 60)
 )
 
@@ -1023,6 +1025,10 @@ func cudyBurnDelta(points []point) (total float64, reset bool) {
 // has no calendar-scoped counter, so this is based on observed total_bytes
 // deltas over the requested window.
 func cudyBurnSummary(ctx context.Context, rdb *redis.Client, start, end int64) map[string]any {
+	return cudyUsageWindow(ctx, rdb, start, end, false)
+}
+
+func cudyUsageWindow(ctx context.Context, rdb *redis.Client, start, end int64, closing bool) map[string]any {
 	out := map[string]any{
 		"available":      false,
 		"window_seconds": end - start,
@@ -1030,19 +1036,34 @@ func cudyBurnSummary(ctx context.Context, rdb *redis.Client, start, end int64) m
 		"end":            end,
 	}
 	if rdb == nil {
+		out["reason"] = "history_unavailable"
 		return out
 	}
 	// Counters must use the bucket's last value; averaging a cumulative counter
 	// would understate the delta between buckets.
-	points, source, err := resolveHistoryMode(ctx, rdb, "cudy_total_bytes", start, end, "last")
+	lastQueryTS := end
+	if closing {
+		lastQueryTS--
+	}
+	points, source, err := resolveHistoryMode(ctx, rdb, "cudy_total_bytes", start, lastQueryTS, "last")
 	if err != nil {
+		out["reason"] = "history_unavailable"
 		return out
 	}
-	if source == "raw" && end-start > rawRetentionSecs || len(points) > 0 && points[0].ts-start > 7200 {
+	// Rollups are queried by bucket start but report the last sample's
+	// timestamp, which may fall beyond the requested window.
+	kept := points[:0]
+	for _, p := range points {
+		if p.ts >= start && p.ts <= lastQueryTS {
+			kept = append(kept, p)
+		}
+	}
+	points = kept
+	if !closing && (source == "raw" && end-start > rawRetentionSecs || len(points) > 0 && points[0].ts-start > 7200) {
 		out["reason"] = "insufficient_history_coverage"
 		return out
 	}
-	if len(points) < 2 {
+	if len(points) < 2 || points[0].ts >= points[len(points)-1].ts {
 		return out
 	}
 	first, last := points[0], points[len(points)-1]
@@ -1153,25 +1174,52 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cycleStart := int64(0)
-	if v := r.URL.Query().Get("since"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n <= now {
-			cycleStart = n
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	var cycleStart int64
+	cycleEnd := now
+	closing := r.URL.Query().Has("until")
+	if r.URL.Query().Has("since") {
+		var err error
+		cycleStart, err = strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+		if err != nil || cycleStart <= 0 || cycleStart > now {
+			http.Error(w, "invalid since timestamp", http.StatusBadRequest)
+			return
+		}
+	} else if !closing {
+		cycle, err := loadActiveCudyCycle(ctx, cudyStore())
+		if err != nil {
+			http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if cycle != nil {
+			cycleStart = cycle.StartTS
+		}
+	}
+	if closing {
+		var err error
+		cycleEnd, err = strconv.ParseInt(r.URL.Query().Get("until"), 10, 64)
+		if err != nil || cycleStart == 0 || cycleEnd <= cycleStart {
+			http.Error(w, "until must be after since", http.StatusBadRequest)
+			return
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	defer cancel()
-	response := map[string]any{
-		"ts":       now,
-		"usage":    usage,
-		"config":   config,
-		"enforced": enforced,
-		"burn":     cudyBurnSummary(ctx, historyCache, start, now),
-		"drift":    cudyDriftSummary(usage, config),
-	}
+	response := map[string]any{"ts": now}
 	if cycleStart > 0 {
-		response["cycle"] = cudyBurnSummary(ctx, historyCache, cycleStart, now)
+		window := cudyUsageWindow(ctx, historyCache, cycleStart, cycleEnd, closing)
+		if closing && window["reason"] == "history_unavailable" {
+			http.Error(w, "usage history unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		response["cycle"] = window
+	}
+	if !closing {
+		response["usage"] = usage
+		response["config"] = config
+		response["enforced"] = enforced
+		response["burn"] = cudyBurnSummary(ctx, historyCache, start, now)
+		response["drift"] = cudyDriftSummary(usage, config)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
@@ -1179,12 +1227,51 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 
 // cudyConfigResponse is the dashboard-facing quota configuration. Redis values
 // win; otherwise the router's own total limit/allowance is used.
+type cudyActiveCycle struct {
+	StartTS        int64  `json:"start_ts"`
+	EndTS          *int64 `json:"end_ts"`
+	AllowanceBytes int64  `json:"allowance_bytes"`
+	Label          string `json:"label"`
+	Timezone       string `json:"timezone"`
+}
+
+func loadActiveCudyCycle(ctx context.Context, store redisCudyStore) (*cudyActiveCycle, error) {
+	if store == nil {
+		return nil, nil
+	}
+	raw, err := store.Get(ctx, cudyCyclesKey).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Version int64 `json:"version"`
+		Payload struct {
+			Cycles []cudyActiveCycle `json:"cycles"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return nil, err
+	}
+	if doc.Version <= 0 || len(doc.Payload.Cycles) == 0 {
+		return nil, errors.New("invalid Cudy cycle ledger")
+	}
+	cycle := &doc.Payload.Cycles[0]
+	if cycle.EndTS != nil || cycle.StartTS <= 0 || cycle.AllowanceBytes <= 0 {
+		return nil, errors.New("invalid active Cudy cycle")
+	}
+	return cycle, nil
+}
+
 type cudyConfigResponse struct {
-	PlanCapGB    float64 `json:"plan_cap_gb"`
-	ResetDay     int     `json:"reset_day"`
-	PlanCapBytes int64   `json:"plan_cap_bytes"`
-	Source       string  `json:"source"`
-	Configured   bool    `json:"configured"`
+	ActiveCycle  *cudyActiveCycle `json:"active_cycle,omitempty"`
+	PlanCapGB    float64          `json:"plan_cap_gb"`
+	ResetDay     int              `json:"reset_day"`
+	PlanCapBytes int64            `json:"plan_cap_bytes"`
+	Source       string           `json:"source"`
+	Configured   bool             `json:"configured"`
 }
 
 func cudyUsageConfigSnapshot() map[string]interface{} {
@@ -1305,7 +1392,21 @@ func handleCudyConfig(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		cfg := loadCudyConfig(ctx, cudyStore(), cudyUsageConfigSnapshot())
+		store := cudyStore()
+		cycle, err := loadActiveCudyCycle(ctx, store)
+		if err != nil {
+			http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var cfg cudyConfigResponse
+		if cycle != nil {
+			cfg = cudyConfigResponse{
+				ActiveCycle: cycle, PlanCapBytes: cycle.AllowanceBytes, PlanCapGB: float64(cycle.AllowanceBytes) / (1 << 30),
+				ResetDay: time.Unix(cycle.StartTS, 0).In(cudyBillingLocation).Day(), Source: "labops", Configured: true,
+			}
+		} else {
+			cfg = loadCudyConfig(ctx, store, cudyUsageConfigSnapshot())
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(cfg)
 	case http.MethodPut:
@@ -1344,8 +1445,18 @@ func handlePutCudyConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "reset_day out of range", http.StatusBadRequest)
 		return
 	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
+	cycle, err := loadActiveCudyCycle(ctx, store)
+	if err != nil {
+		http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if cycle != nil {
+		http.Error(w, "billing cycles are managed in LabOps", http.StatusConflict)
+		return
+	}
 	values, err := loadCudyConfigValues(ctx, store)
 	if err != nil {
 		log.Printf("cudy config load failed: %v", err)
@@ -1380,7 +1491,7 @@ const cudyDeviceHour = int64(3600)
 var cudyBillingLocation = func() *time.Location {
 	name := os.Getenv("CUDY_BILLING_TZ")
 	if name == "" {
-		return time.UTC
+		name = "Africa/Tripoli"
 	}
 	loc, err := time.LoadLocation(name)
 	if err != nil {
@@ -1593,8 +1704,18 @@ func handleCudyDeviceUsage(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	if since == 0 {
-		cfg := loadCudyConfig(ctx, cudyStore(), cudyUsageConfigSnapshot())
-		since = cudyCycleStart(now, cfg.ResetDay).Unix()
+		store := cudyStore()
+		cycle, err := loadActiveCudyCycle(ctx, store)
+		if err != nil {
+			http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if cycle != nil {
+			since = cycle.StartTS
+		} else {
+			cfg := loadCudyConfig(ctx, store, cudyUsageConfigSnapshot())
+			since = cudyCycleStart(now, cfg.ResetDay).Unix()
+		}
 	}
 	end := now.Add(-15 * time.Minute).Truncate(time.Hour).Unix()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()

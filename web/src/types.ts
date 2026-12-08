@@ -56,6 +56,12 @@ export interface CudyCellular {
 
 /** Dashboard-facing quota configuration from GET/PUT /api/cudy/config. */
 export interface CudyConfig {
+  active_cycle?: {
+    label: string;
+    start_ts: number;
+    timezone: string;
+    allowance_bytes: number;
+  };
   plan_cap_gb?: number;
   reset_day?: number;
   plan_cap_bytes?: number;

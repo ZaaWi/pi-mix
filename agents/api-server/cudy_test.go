@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strconv"
@@ -803,9 +804,9 @@ func TestCudyConfigPutAndGet(t *testing.T) {
 		t.Fatalf("clear did not fall back: %+v", cfg)
 	}
 	wantCalls := []string{
-		"get " + cudyConfigKey, "set " + cudyConfigKey, "get " + cudyConfigKey,
-		"get " + cudyConfigKey,
-		"get " + cudyConfigKey, "set " + cudyConfigKey, "get " + cudyConfigKey,
+		"get " + cudyCyclesKey, "get " + cudyConfigKey, "set " + cudyConfigKey, "get " + cudyConfigKey,
+		"get " + cudyCyclesKey, "get " + cudyConfigKey,
+		"get " + cudyCyclesKey, "get " + cudyConfigKey, "set " + cudyConfigKey, "get " + cudyConfigKey,
 	}
 	if !reflect.DeepEqual(store.calls, wantCalls) {
 		t.Fatalf("commands = %v, want %v", store.calls, wantCalls)
@@ -865,8 +866,8 @@ func TestCudyConfigLegacyHashMigration(t *testing.T) {
 		t.Fatalf("legacy hash was not replaced with persistent JSON: %+v", store)
 	}
 	wantCalls := []string{
-		"get " + cudyConfigKey, "hgetall " + cudyConfigKey,
-		"get " + cudyConfigKey, "hgetall " + cudyConfigKey,
+		"get " + cudyCyclesKey, "get " + cudyConfigKey, "hgetall " + cudyConfigKey,
+		"get " + cudyCyclesKey, "get " + cudyConfigKey, "hgetall " + cudyConfigKey,
 		"set " + cudyConfigKey, "get " + cudyConfigKey,
 	}
 	if !reflect.DeepEqual(store.calls, wantCalls) {
@@ -982,5 +983,26 @@ func TestCudyCycleStartClampsToMonthInBillingZone(t *testing.T) {
 	want := time.Date(2026, 2, 28, 0, 0, 0, 0, loc)
 	if got := cudyCycleStart(now, 31); !got.Equal(want) {
 		t.Fatalf("cycle start = %v, want %v", got, want)
+	}
+}
+
+func TestCudyConfigUsesLedger(t *testing.T) {
+	store := newFakeCudyStore()
+	store.vals[cudyConfigKey] = `{"plan_cap_gb":50,"reset_day":7}`
+	store.vals[cudyCyclesKey] = `{"version":2,"payload":{"cycles":[{"start_ts":1796680837,"end_ts":null,"allowance_bytes":322122547200,"timezone":"Africa/Tripoli","label":"Dec 2026 · 300 GiB"}]}}`
+	cudyStoreOverride = store
+	t.Cleanup(func() { cudyStoreOverride = nil })
+
+	rec := httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("GET", "/api/cudy/config", nil))
+	var config cudyConfigResponse
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &config) != nil || config.ActiveCycle == nil ||
+		config.ActiveCycle.StartTS != 1796680837 || config.PlanCapGB != 300 || config.Source != "labops" {
+		t.Fatalf("unexpected ledger config: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"plan_cap_gb":25}`)))
+	if rec.Code != http.StatusConflict || len(store.calls) != 2 {
+		t.Fatalf("legacy config mutation was not blocked: %d %v", rec.Code, store.calls)
 	}
 }
