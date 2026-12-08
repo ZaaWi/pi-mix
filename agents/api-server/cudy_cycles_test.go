@@ -42,10 +42,10 @@ func (h cudyTestHistory) ZRangeByScoreWithScores(_ context.Context, key string, 
 	return redis.NewZSliceCmdResult(h.rangeByScore(key, spec), nil)
 }
 
-func testCudyRollups(start, end int64, step int64) []redis.Z {
+func testCudyWAN(start, end, bytes int64) []redis.Z {
 	var buckets []redis.Z
-	for ts := start - start%900; ts < end+900; ts += 900 {
-		payload := fmt.Sprintf(`{"c":1,"l":%d,"lt":%d}`, ((ts-start)/900+10)*step, ts+898)
+	for ts := start - start%3600; ts < end; ts += 3600 {
+		payload := fmt.Sprintf(`{"hour_ts":%d,"total_bytes":%d,"coverage_seconds":3600,"sample_count":60}`, ts, bytes)
 		buckets = append(buckets, redis.Z{Score: float64(ts), Member: payload})
 	}
 	return buckets
@@ -64,8 +64,8 @@ func TestCudyForecastUsesMeasuredCycleCoverage(t *testing.T) {
 	now := time.Now().Truncate(time.Hour).Unix()
 	start := now - 3*3600 + 60
 	cache := cudyTestHistory{raw: map[string][]redis.Z{
-		seriesKey("15m", "cudy_total_bytes"): testCudyRollups(now-8*cudyDay, now, 1024),
-		cudyDeviceUsageKey:                   testCudyDeviceBuckets(now-8*cudyDay, now, 20),
+		cudyWANKey:         testCudyWAN(now-8*cudyDay, now, 1024),
+		cudyDeviceUsageKey: testCudyDeviceBuckets(now-8*cudyDay, now-3600, 20),
 	}}
 	ctx := context.Background()
 	cycle := cudyActiveCycle{ID: "new-plan", StartTS: start, AllowanceBytes: 100000}
@@ -73,16 +73,16 @@ func TestCudyForecastUsesMeasuredCycleCoverage(t *testing.T) {
 	if err != nil || usage.Burn.Start != start || measured.StartTS < start || measured.EndTS >= now {
 		t.Fatalf("WAN window crossed renewal: %+v, %+v, %v", usage, measured, err)
 	}
-	if usage.ForecastStatus != "warming_up" || usage.ProjectedEndBytes != nil || usage.DaysToCap != nil {
-		t.Fatalf("forecast before four measured hours: %+v", usage)
+	if usage.ForecastStatus != "collecting_baseline" || usage.ProjectedEndBytes != nil || usage.DaysToCap != nil {
+		t.Fatalf("forecast before 24 elapsed hours: %+v", usage)
 	}
 	devices, err := collectCudyDeviceUsage(ctx, cache, cycle, time.Unix(now, 0), 7)
-	if err != nil || devices.WindowStart != start || devices.CycleHours != 1 ||
-		devices.BurnHours != 1 || devices.WANBytes != 20 || devices.ForecastStatus != "warming_up" {
+	if err != nil || devices.WindowStart != start || devices.CycleHours != 3 ||
+		devices.BurnHours != 3 || devices.WANBytes != 3055 || devices.ForecastStatus != "collecting_baseline" {
 		t.Fatalf("device window included prior-cycle buckets: %+v, %v", devices, err)
 	}
 
-	cycle.AllowanceBytes = 20
+	cycle.StartTS, cycle.AllowanceBytes = now-cudyDay, 20
 	usage, _, err = collectCudyCycleUsage(ctx, cache, cycle, now)
 	if err != nil || usage.ForecastStatus != "cap_reached" || usage.DaysToCap != nil || usage.DaysRemaining < 0 {
 		t.Fatalf("cap reached forecast: %+v, %v", usage, err)
@@ -108,8 +108,8 @@ func TestCudyCycleIDRoutesAndHistory(t *testing.T) {
 	store.vals[cudyCyclesKey] = fmt.Sprintf(`{"version":3,"payload":{"cycles":[{"id":"active","start_ts":%d,"end_ts":null,"allowance_bytes":2000000},
 		{"id":"previous","start_ts":%d,"end_ts":%d,"allowance_bytes":2000000}]}}`, renewed, closedStart, renewed)
 	cudyStoreOverride, cudyHistoryOverride = store, cudyTestHistory{raw: map[string][]redis.Z{
-		seriesKey("15m", "cudy_total_bytes"): testCudyRollups(closedStart, now, 1000),
-		cudyDeviceUsageKey:                   testCudyDeviceBuckets(closedStart, now, 100),
+		cudyWANKey:         testCudyWAN(closedStart, now, 1000),
+		cudyDeviceUsageKey: testCudyDeviceBuckets(closedStart, now-3600, 100),
 	}}
 	t.Cleanup(func() { cudyStoreOverride, cudyHistoryOverride = nil, nil })
 
@@ -154,7 +154,7 @@ func TestCudyCycleIDRoutesAndHistory(t *testing.T) {
 			} else {
 				var response cudyDeviceUsageResponse
 				if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.CycleID != want ||
-					(want == "previous" && (response.End != renewed || response.CycleHours != 23 || response.TodayHours != 0)) {
+					(want == "previous" && (response.End != renewed || response.CycleHours != 25 || response.TodayHours != 0)) {
 					t.Fatalf("unexpected selected device cycle: %s", rec.Body)
 				}
 			}
@@ -207,14 +207,52 @@ func TestCudyRouterUsesRedisSnapshot(t *testing.T) {
 	}
 }
 
-func TestCudyDailyUsageLeavesMultiDayTelemetryGapUnallocated(t *testing.T) {
+func TestCudyNightBucketsAndFullCycleParity(t *testing.T) {
 	midnight := time.Date(2026, 11, 8, 0, 0, 0, 0, cudyBillingLocation).Unix()
-	points := []point{{ts: midnight + 60, val: 100}, {ts: midnight + 120, val: 200},
-		{ts: midnight + 2*cudyDay, val: 600}, {ts: midnight + 2*cudyDay + 60, val: 700}}
-	result := measureCudyWAN(points, "raw", midnight, midnight+3*cudyDay, cudyBillingLocation, true)
-	if result.DeltaBytes == nil || *result.DeltaBytes != 600 || result.DailyUnallocatedBytes != 400 ||
-		result.CoverageSeconds != 240 || len(result.Daily) != 2 || result.Daily[0].UsedBytes != 100 || result.Daily[1].UsedBytes != 100 {
-		t.Fatalf("gap distribution: %+v", result)
+	start, end := midnight-3600, midnight+cudyDay+3600
+	cycle := cudyActiveCycle{StartTS: start, EndTS: &end, NightWindow: cudyNightWindow{
+		Enabled: true, Mode: "separate_pool", Start: "23:30", End: "00:15",
+	}}
+	buckets := []cudyWANHour{
+		{Hour: start, Total: 91, Covered: 1800, Quarters: []cudyWANSpan{
+			{Start: start, End: start + 900, Total: 11, Covered: 900},
+			{Start: start + 1800, End: start + 2700, Total: 80, Covered: 900},
+		}},
+		{Hour: midnight, Total: 120, Covered: 3600},
+		{Hour: midnight + cudyDay, Total: 12, Covered: 3600},
+	}
+	got := measureCudyLedger(buckets, cycle, start, end, end, true)
+	if !got.Available || *got.DeltaBytes != 223 || *got.NightBytes != 113 || *got.BillableBytes != 110 ||
+		len(got.Daily) != 3 || got.Daily[0].MissingHours != .5 || got.Daily[1].MissingHours != 23 || got.Daily[2].MissingHours != 0 {
+		t.Fatalf("unexpected cycle split: %+v (%+v)", got, got.Daily)
+	}
+	for _, day := range got.Daily {
+		if day.TotalBytes != day.BillableBytes+day.NightBytes {
+			t.Fatalf("daily split is inconsistent: %+v", day)
+		}
+	}
+}
+
+func TestCudyUsageRecomputeWANResponse(t *testing.T) {
+	now := time.Now()
+	day := cudyDayStart(now.Add(-48*time.Hour).Unix(), cudyBillingLocation).Unix()
+	start, end := day-3600, day+3600
+	cudyHistoryOverride = cudyTestHistory{raw: map[string][]redis.Z{cudyWANKey: testCudyWAN(start, end, 3600)}}
+	t.Cleanup(func() { cudyHistoryOverride = nil })
+	query := fmt.Sprintf("?since=%d&until=%d&night_start=23:30&night_end=00:15&night_mode=zero_rated", start, end)
+	rec := httptest.NewRecorder()
+	handleCudyUsage(rec, httptest.NewRequest("GET", "/api/cudy/usage"+query, nil))
+	var response struct {
+		Cycle cudyWANMeasurement `json:"cycle"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != 200 {
+		t.Fatalf("invalid recompute response: %d %s", rec.Code, rec.Body)
+	}
+	got := response.Cycle
+	if got.Start != start || got.End != end || got.StartTS != start || got.EndTS >= end ||
+		got.Source != "kernel_wan" || !got.Available || *got.BillableBytes != 4500 || *got.NightBytes != 2700 ||
+		*got.DeltaBytes != 7200 || got.CoveragePct != 100 {
+		t.Fatalf("unexpected recompute fields: %s", rec.Body)
 	}
 }
 

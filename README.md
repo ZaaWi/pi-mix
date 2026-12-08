@@ -28,7 +28,7 @@ Root cause: the ingestor used a persistent MQTT session (`SetCleanSession(false)
 - `agents/`, `web/`, `firmware/`: application source.
 - `k8s/`: sensor application manifests and encrypted credentials.
 - `infrastructure/database/`: shared PostgreSQL/Redis, access policies and daily HDD backups. Manage separately from the sensor Argo application; shared resources have prune/delete protection.
-- `agents/db-ingestor/migrations/`: explicitly applied database schema and upgrades. Runtime writers do not have DDL privileges.
+- `agents/ingestor/migrations/`: explicitly applied database schema and upgrades. Runtime writers do not have DDL privileges.
 - `ops/`: recovery, credential provisioning and manual firmware job. Firmware is flashed explicitly, never as an automatic sync hook.
 
 GitHub Actions tests all Go services, Python publishers and the typed dashboard build before publishing images. Vaio workloads have amd64 and arm64 images. One manifest commit updates all images together only after every build succeeds. Hardware services use Recreate to avoid simultaneous UART/GPIO/MQTT ownership.
@@ -48,7 +48,7 @@ The Cudy LT18 4G router is read-only scraped by the `cudy-collector` (separate r
 
 ## Verification and backups
 
-Run `go test ./...` in each Go agent directory, `python3 -m unittest discover -s tests`, and `npm ci && npm run build` in `web`. Database replay/late-arrival integration tests additionally require `TEST_PG_DSN` pointing to a disposable database with both SQL migrations applied. Never use a production database for test setup.
+Run `go test ./...` in each Go agent directory, `python3 -m unittest discover -s tests`, and `npm ci && npm run build` in `web`. Database replay/late-arrival integration tests additionally require `TEST_PG_DSN` pointing to a disposable database with the SQL migrations applied in order. Never use a production database for test setup.
 
 The PostgreSQL CronJob writes a validated compressed cluster dump at 03:15 UTC
 to a retained static volume on `the-bear`, while PostgreSQL itself runs on the

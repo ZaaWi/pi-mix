@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: dashboard
-        image: docker.io/mhmdzawi/pi-mix-dashboard:20261208-cudy-history-ui2
+        image: docker.io/mhmdzawi/pi-mix-dashboard:20261208-wan-ledger
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 80

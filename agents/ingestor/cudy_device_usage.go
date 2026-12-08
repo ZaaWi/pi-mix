@@ -189,60 +189,6 @@ func readDeviceSnapshots(ctx context.Context, rdb *redis.Client, hour int64) ([]
 	return snapshots, nil
 }
 
-// Each quarter's last cumulative counter is a boundary reading. Start with
-// the preceding quarter so traffic in the first quarter is included.
-func wanCounterDelta(items []redis.Z, hour int64) (int64, bool) {
-	var quarters [5]agg
-	for _, item := range items {
-		var reading agg
-		if err := json.Unmarshal([]byte(item.Member.(string)), &reading); err != nil || reading.C <= 0 || reading.L < 0 {
-			continue
-		}
-		index := (int64(item.Score) - (hour - bucketSecs)) / bucketSecs
-		if index >= 0 && index < int64(len(quarters)) && betterAgg(reading, quarters[index]) {
-			quarters[index] = reading
-		}
-	}
-	var delta float64
-	for i, reading := range quarters {
-		if reading.C == 0 {
-			return 0, false
-		}
-		if i > 0 {
-			step := reading.L - quarters[i-1].L
-			if step < 0 {
-				step = reading.L // Counter reset within this quarter.
-			}
-			delta += step
-		}
-	}
-	return int64(math.Round(delta)), true
-}
-
-func readHourlyWAN(ctx context.Context, rdb *redis.Client, hour int64) (int64, bool, error) {
-	window := &redis.ZRangeBy{
-		Min: strconv.FormatInt(hour-bucketSecs, 10),
-		Max: "(" + strconv.FormatInt(hour+hourSeconds, 10),
-	}
-	pipe := rdb.Pipeline()
-	rx := pipe.ZRangeByScoreWithScores(ctx, seriesKey("15m", "cudy_cellular_rx_bytes"), window)
-	tx := pipe.ZRangeByScoreWithScores(ctx, seriesKey("15m", "cudy_cellular_tx_bytes"), window)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, false, err
-	}
-	down, downOK := wanCounterDelta(rx.Val(), hour)
-	up, upOK := wanCounterDelta(tx.Val(), hour)
-	if downOK && upOK {
-		return down + up, true, nil
-	}
-	items, err := rdb.ZRangeByScoreWithScores(ctx, seriesKey("15m", "cudy_total_bytes"), window).Result()
-	if err != nil {
-		return 0, false, err
-	}
-	total, ok := wanCounterDelta(items, hour)
-	return total, ok, nil
-}
-
 func persistDeviceUsage(ctx context.Context, db *sql.DB, bucket deviceUsageBucket) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

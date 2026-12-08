@@ -69,30 +69,13 @@ func TestIntegrateDeviceUsageClipsAndClamps(t *testing.T) {
 	}
 }
 
-func TestWANCounterDelta(t *testing.T) {
-	const hour = int64(3600)
-	var items []redis.Z
-	for i, value := range []float64{100, 200, 25, 50, 90} {
-		body := mustJSON(t, agg{C: 1, L: value, Lt: hour + int64(i)*bucketSecs - 1})
-		items = append(items, redis.Z{Score: float64(hour + int64(i-1)*bucketSecs), Member: string(body)})
-	}
-	if delta, ok := wanCounterDelta(items, hour); !ok || delta != 190 {
-		t.Fatalf("WAN delta = %d, %v, want 190, true", delta, ok)
-	}
-	if _, ok := wanCounterDelta(items[1:], hour); ok {
-		t.Fatal("WAN hour without a baseline was marked complete")
-	}
-}
-
 func TestDeviceUsageRollupAndBackfill(t *testing.T) {
 	rdb := testRedis(t)
 	db := testPG(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Hour).Add(20 * time.Minute)
 	hour := now.Truncate(time.Hour).Add(-time.Hour).Unix()
-	rx := seriesKey("15m", "cudy_cellular_rx_bytes")
-	tx := seriesKey("15m", "cudy_cellular_tx_bytes")
-	keys := []string{deviceUsageKey, deviceUsageCursorKey, deviceClientsKey, rx, tx}
+	keys := []string{deviceUsageKey, deviceUsageCursorKey, deviceClientsKey, wanKey, wanReadyKey}
 	t.Cleanup(func() {
 		rdb.Del(context.Background(), keys...)
 		db.ExecContext(context.Background(), `DELETE FROM cudy_device_usage_hourly WHERE bucket_ts=$1`, hour)
@@ -100,14 +83,11 @@ func TestDeviceUsageRollupAndBackfill(t *testing.T) {
 	if err := rdb.Set(ctx, deviceUsageCursorKey, hour-hourSeconds, 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{rx, tx} {
-		for i := 0; i < 5; i++ {
-			ts := hour + int64(i-1)*bucketSecs
-			member := mustJSON(t, agg{C: 1, L: float64(i * 50000), Lt: ts + bucketSecs - 1})
-			if err := rdb.ZAdd(ctx, key, redis.Z{Score: float64(ts), Member: string(member)}).Err(); err != nil {
-				t.Fatal(err)
-			}
-		}
+	if err := mirrorWAN(ctx, rdb, []wanHour{{Hour: hour, Total: 400000}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.Set(ctx, wanReadyKey, "1", 0).Err(); err != nil {
+		t.Fatal(err)
 	}
 	for _, ts := range []int64{hour - 10, hour + 50} {
 		snapshot := deviceSnapshot{TS: ts, Clients: []deviceReading{{MAC: "AA:BB:CC:DD:EE:FF", UpKbps: 8}}}

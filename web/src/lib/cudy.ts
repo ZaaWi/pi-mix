@@ -98,7 +98,7 @@ export const signalState = (value: number | null | undefined, spec: SignalSpec):
   let label = 'Poor';
   let color = '#f87171';
   if (value >= spec.excellent) {
-    label = 'Good';
+    label = 'Excellent';
     color = '#34d399';
   } else if (value >= spec.good) {
     label = 'Good';
@@ -187,3 +187,16 @@ export const readNumber = (value: unknown): number | null => {
   }
   return null;
 };
+
+export type WANUnit = 'GB' | 'GiB';
+
+export const WAN_UNIT_BYTES: Record<WANUnit, number> = { GB: 1000 ** 3, GiB: 1024 ** 3 };
+
+export const otherWANUnit = (unit: WANUnit): WANUnit => unit === 'GB' ? 'GiB' : 'GB';
+
+export function formatWAN(bytes: number | null | undefined, unit: WANUnit): string {
+  if (bytes == null || !Number.isFinite(bytes)) return '—';
+  const amount = bytes / WAN_UNIT_BYTES[unit];
+  if (amount > 0 && amount < 0.01) return `<0.01 ${unit}`;
+  return `${amount.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+}

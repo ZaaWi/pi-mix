@@ -5,9 +5,10 @@ import { LiveMetricsGrid } from './components/LiveMetricsGrid';
 import { HistoryCharts } from './components/HistoryCharts';
 import { MessagesPanel } from './components/MessagesPanel';
 import { CudyTab } from './components/CudyTab';
+import { CudyV2Tab } from './components/CudyV2Tab';
 import { CudyEvent, SensorData } from './types';
 
-type Tab = 'sensors' | 'cudy';
+type Tab = 'sensors' | 'cudy' | 'cudy-v2';
 
 interface StatusResponse {
   mqtt_connected?: boolean;
@@ -83,14 +84,14 @@ function App() {
     && !status.sensors?.dht11?.stale
     && !status.sensors?.ldr?.stale;
   const cudyFresh = !!status?.mqtt_connected && !status.sensors?.cudy?.stale;
-  const fresh = tab === 'cudy' ? cudyFresh : sensorsFresh;
-  const staleLabel = tab === 'cudy' ? 'ROUTER DATA STALE' : 'SENSOR DATA STALE';
+  const fresh = tab !== 'sensors' ? cudyFresh : sensorsFresh;
+  const staleLabel = tab !== 'sensors' ? 'ROUTER DATA STALE' : 'SENSOR DATA STALE';
 
   return (
     <div className="dashboard-container">
       <header className="header">
         <h1>pi-mix telemetry</h1>
-        <p>{tab === 'cudy' ? 'Cudy LTE router telemetry' : 'Live edge-to-cloud sensor metrics'}</p>
+        <p>{tab !== 'sensors' ? 'Cudy LTE router telemetry' : 'Live edge-to-cloud sensor metrics'}</p>
 
         <nav className="tabs" aria-label="Dashboard sections">
           <button
@@ -109,6 +110,14 @@ function App() {
           >
             <Router size={16} /> Cudy Router
           </button>
+          <button
+            type="button"
+            className={`tab ${tab === 'cudy-v2' ? 'tab-active' : ''}`}
+            aria-pressed={tab === 'cudy-v2'}
+            onClick={() => setTab('cudy-v2')}
+          >
+            <Router size={16} /> Cudy v2
+          </button>
         </nav>
 
         <div className={`status-badge ${isConnected && fresh ? 'status-live' : 'status-offline'}`}>
@@ -123,6 +132,8 @@ function App() {
           <HistoryCharts />
           <MessagesPanel />
         </>
+      ) : tab === 'cudy-v2' ? (
+        <CudyV2Tab />
       ) : (
         <CudyTab cudy={state.cudy} liveEvents={cudyEvents} />
       )}

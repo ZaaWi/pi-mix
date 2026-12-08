@@ -278,6 +278,9 @@ func handleCudyState(topic string, payload []byte) {
 	if area == "cellular" || area == "wan" || area == "interfaces" {
 		mirrorCudyRouter()
 	}
+	if area == "usage" {
+		mirrorCudyFirmwareUsage(body)
+	}
 	if area == "clients" {
 		if sample, ok := clientSampleFromState(body); ok {
 			cudyClientRing.add(sample)

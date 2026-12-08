@@ -503,6 +503,7 @@ func trimAll(ctx context.Context, rdb *redis.Client, now time.Time, cfg config) 
 	}
 	pipe := rdb.Pipeline()
 	base := now.Unix()
+	pipe.ZRemRangeByScore(ctx, wanKey, "-inf", "("+strconv.FormatInt(now.Add(-wanRetention).Truncate(time.Hour).Unix(), 10))
 	pipe.ZRemRangeByScore(ctx, deviceUsageKey, "-inf", "("+strconv.FormatInt(now.Add(-deviceUsageRetention).Unix(), 10))
 	for _, series := range plainKeys {
 		cutoff := strconv.FormatInt(base-cutoffs[series], 10)
@@ -521,6 +522,15 @@ func ensureBackfill(ctx context.Context, rdb *redis.Client, db *sql.DB, cfg conf
 	ok, err := rdb.Exists(ctx, markerKey).Result()
 	if err != nil {
 		return fmt.Errorf("redis exists: %w", err)
+	}
+	wanReady, err := rdb.Exists(ctx, wanReadyKey).Result()
+	if err != nil {
+		return fmt.Errorf("WAN ledger backfill marker: %w", err)
+	}
+	if ok == 0 || wanReady == 0 {
+		if err := backfillWAN(ctx, db, rdb, time.Now()); err != nil {
+			return fmt.Errorf("backfill WAN ledger: %w", err)
+		}
 	}
 	deviceReady, err := rdb.Exists(ctx, deviceUsageCursorKey).Result()
 	if err != nil {
@@ -605,8 +615,10 @@ ORDER BY metric, ts ASC`, interval, int(days))
 // (ended at least fifteen minutes ago) into the 1h series and appends the
 // closed hour (4x15m + 1h rows) to PostgreSQL. Failures keep the dirty mark so
 // the next maintenance pass retries.
-func rollupClosedHours(ctx context.Context, rdb *redis.Client, db *sql.DB, now time.Time) {
-	if err := rollupDeviceUsage(ctx, rdb, db, now); err != nil {
+func rollupClosedHours(ctx context.Context, rdb *redis.Client, db *sql.DB, now time.Time, rawHours float64) {
+	if err := rollupWAN(ctx, rdb, db, now, rawHours); err != nil {
+		log.Printf("rollup cudy WAN usage: %v", err)
+	} else if err := rollupDeviceUsage(ctx, rdb, db, now); err != nil {
 		log.Printf("rollup cudy device usage: %v", err)
 	}
 	cutoff := now.Add(-15 * time.Minute).Unix()
@@ -793,7 +805,7 @@ func runMaintenance(ctx context.Context, rdb *redis.Client, db *sql.DB, cfg conf
 	if err := ensureBackfill(ctx, rdb, db, cfg); err != nil {
 		log.Printf("backfill: %v", err)
 	}
-	rollupClosedHours(ctx, rdb, db, now)
+	rollupClosedHours(ctx, rdb, db, now, cfg.rawHours)
 	prunePGAtMostDaily(ctx, db, cfg)
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -613,34 +614,6 @@ func TestHandleCudyClientsHistoryEndpoint(t *testing.T) {
 	}
 }
 
-func TestCudyProjection(t *testing.T) {
-	const gib = 1 << 30
-	// 1 GiB over one day is 1 GiB/day and 30 GiB over 30 days.
-	perDay, projected, ok := cudyProjection(float64(gib), 86400)
-	if !ok {
-		t.Fatal("expected a projection")
-	}
-	if perDay != float64(gib) {
-		t.Fatalf("perDay = %v, want %v", perDay, float64(gib))
-	}
-	if projected != float64(gib)*30 {
-		t.Fatalf("projected = %v, want %v", projected, float64(gib)*30)
-	}
-	if _, _, ok := cudyProjection(-1, 86400); ok {
-		t.Fatal("a counter reset must not project")
-	}
-	if _, _, ok := cudyProjection(1, 0); ok {
-		t.Fatal("a zero-length window must not project")
-	}
-}
-
-func TestCudyBurnSummaryWithoutRedis(t *testing.T) {
-	out := cudyBurnSummary(context.Background(), nil, 0, 100)
-	if out["available"] != false {
-		t.Fatalf("expected unavailable without redis: %v", out)
-	}
-}
-
 func TestCudyDriftSummary(t *testing.T) {
 	out := cudyDriftSummary(
 		map[string]interface{}{"total_bytes": float64(1000)},
@@ -655,6 +628,8 @@ func TestCudyDriftSummary(t *testing.T) {
 }
 
 func TestHandleCudyUsageEnforcedFlag(t *testing.T) {
+	cudyHistoryOverride = cudyTestHistory{}
+	t.Cleanup(func() { cudyHistoryOverride = nil })
 	resetCudyState()
 	resetCudyEvents()
 	defer resetCudyState()
@@ -707,24 +682,6 @@ func TestParseAggMembersMode(t *testing.T) {
 		if pts[0].ts != wantTS {
 			t.Fatalf("%s: ts = %d, want %d", mode, pts[0].ts, wantTS)
 		}
-	}
-}
-
-func TestCudyBurnDeltaAcrossResets(t *testing.T) {
-	// 100 -> 150 (50), reset to 20 (+20), 20 -> 70 (50): 120 total.
-	points := []point{{ts: 1, val: 100}, {ts: 2, val: 150}, {ts: 3, val: 20}, {ts: 4, val: 70}}
-	total, reset := cudyBurnDelta(points)
-	if total != 120 || !reset {
-		t.Fatalf("delta = %v reset=%v, want 120 true", total, reset)
-	}
-
-	total, reset = cudyBurnDelta([]point{{ts: 1, val: 10}, {ts: 2, val: 15}, {ts: 3, val: 30}})
-	if total != 20 || reset {
-		t.Fatalf("delta = %v reset=%v, want 20 false", total, reset)
-	}
-
-	if total, reset := cudyBurnDelta([]point{{ts: 1, val: 10}}); total != 0 || reset {
-		t.Fatalf("single point must not project: %v %v", total, reset)
 	}
 }
 
@@ -961,7 +918,11 @@ func TestCudyDeviceUsageSummary(t *testing.T) {
 			"mac": "aa-bb-cc-dd-ee-ff", "hostname": "new", "ip": "192.0.2.2", "conn_type": "Wired",
 		}},
 	}
-	out := summarizeCudyDeviceUsage(members, clients, now, cudyActiveCycle{StartTS: today + 3600}, 7)
+	buckets := []cudyWANHour{
+		{Hour: today + 3600, Total: 2 * gib, Covered: 3600},
+		{Hour: today + 7200, Total: 4 * gib, Covered: 3600},
+	}
+	out := summarizeCudyDeviceUsage(members, buckets, clients, now, cudyActiveCycle{StartTS: today + 3600}, 7)
 	if out.WANBytes != 6*gib || out.TotalReconciledBytes != out.WANBytes || out.CycleHours != 2 || out.TodayHours != 2 || out.BurnHours != 2 || len(out.Devices) != 2 {
 		t.Fatalf("unexpected household summary: %+v", out)
 	}
@@ -972,7 +933,7 @@ func TestCudyDeviceUsageSummary(t *testing.T) {
 	if device.TodayGB != 3 || device.CycleGB != 3 || device.WANSharePct != 50 || *device.BurnRateGBDay != 36 {
 		t.Fatalf("unexpected usage for %s: %+v", mac, device)
 	}
-	if *device.RecentMBPerHour["last_1h"] != 2048 || *device.RecentMBPerHour["last_3h"] != 1536 {
+	if math.Abs(*device.RecentMBPerHour["last_1h"]-2048) > .0001 || *device.RecentMBPerHour["last_3h"] != 1536 {
 		t.Fatalf("unexpected recent rates: %v", device.RecentMBPerHour)
 	}
 }
