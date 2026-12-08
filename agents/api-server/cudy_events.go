@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1176,6 +1175,10 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
+	selected, ok := requestCudyCycle(w, r, ctx)
+	if !ok {
+		return
+	}
 	var cycleStart int64
 	cycleEnd := now
 	closing := r.URL.Query().Has("until")
@@ -1185,15 +1188,6 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 		if err != nil || cycleStart <= 0 || cycleStart > now {
 			http.Error(w, "invalid since timestamp", http.StatusBadRequest)
 			return
-		}
-	} else if !closing {
-		cycle, err := loadActiveCudyCycle(ctx, cudyStore())
-		if err != nil {
-			http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if cycle != nil {
-			cycleStart = cycle.StartTS
 		}
 	}
 	if closing {
@@ -1206,7 +1200,17 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response := map[string]any{"ts": now}
-	if cycleStart > 0 {
+	if selected != nil {
+		details, measured, err := collectCudyCycleUsage(ctx, cudyHistory(), *selected, now)
+		if err != nil {
+			http.Error(w, "usage history unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		response["cycle"] = measured
+		response["burn"] = details.Burn
+		response["selected_cycle"] = details
+		response["forecast_status"] = details.ForecastStatus
+	} else if cycleStart > 0 {
 		window := cudyUsageWindow(ctx, historyCache, cycleStart, cycleEnd, closing)
 		if closing && window["reason"] == "history_unavailable" {
 			http.Error(w, "usage history unavailable", http.StatusServiceUnavailable)
@@ -1218,7 +1222,12 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 		response["usage"] = usage
 		response["config"] = config
 		response["enforced"] = enforced
-		response["burn"] = cudyBurnSummary(ctx, historyCache, start, now)
+		if selected == nil {
+			if cycleStart > 0 {
+				start = max(start, cycleStart)
+			}
+			response["burn"] = cudyBurnSummary(ctx, historyCache, start, now)
+		}
 		response["drift"] = cudyDriftSummary(usage, config)
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1228,41 +1237,25 @@ func handleCudyUsage(w http.ResponseWriter, r *http.Request) {
 // cudyConfigResponse is the dashboard-facing quota configuration. Redis values
 // win; otherwise the router's own total limit/allowance is used.
 type cudyActiveCycle struct {
-	StartTS        int64  `json:"start_ts"`
-	EndTS          *int64 `json:"end_ts"`
-	AllowanceBytes int64  `json:"allowance_bytes"`
-	Label          string `json:"label"`
-	Timezone       string `json:"timezone"`
+	ID                  string   `json:"id"`
+	StartTS             int64    `json:"start_ts"`
+	EndTS               *int64   `json:"end_ts"`
+	AllowanceBytes      int64    `json:"allowance_bytes"`
+	Label               string   `json:"label"`
+	Timezone            string   `json:"timezone"`
+	Notes               string   `json:"notes"`
+	ClosedUsedBytes     *int64   `json:"closed_used_bytes,omitempty"`
+	ClosedCoveragePct   *float64 `json:"closed_coverage_pct,omitempty"`
+	ClosedAvgDailyBytes *float64 `json:"closed_avg_daily_bytes,omitempty"`
+	ClosedSource        string   `json:"closed_source,omitempty"`
 }
 
 func loadActiveCudyCycle(ctx context.Context, store redisCudyStore) (*cudyActiveCycle, error) {
-	if store == nil {
-		return nil, nil
-	}
-	raw, err := store.Get(ctx, cudyCyclesKey).Result()
-	if errors.Is(err, redis.Nil) {
-		return nil, nil
-	}
-	if err != nil {
+	doc, err := loadCudyLedger(ctx, store)
+	if doc == nil || err != nil {
 		return nil, err
 	}
-	var doc struct {
-		Version int64 `json:"version"`
-		Payload struct {
-			Cycles []cudyActiveCycle `json:"cycles"`
-		} `json:"payload"`
-	}
-	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return nil, err
-	}
-	if doc.Version <= 0 || len(doc.Payload.Cycles) == 0 {
-		return nil, errors.New("invalid Cudy cycle ledger")
-	}
-	cycle := &doc.Payload.Cycles[0]
-	if cycle.EndTS != nil || cycle.StartTS <= 0 || cycle.AllowanceBytes <= 0 {
-		return nil, errors.New("invalid active Cudy cycle")
-	}
-	return cycle, nil
+	return &doc.Payload.Cycles[0], nil
 }
 
 type cudyConfigResponse struct {
@@ -1530,6 +1523,13 @@ type cudyDeviceUsage struct {
 }
 
 type cudyDeviceUsageResponse struct {
+	CycleID              string            `json:"cycle_id,omitempty"`
+	End                  int64             `json:"end"`
+	WindowStart          int64             `json:"window_start"`
+	ForecastStatus       string            `json:"forecast_status"`
+	UsedBytes            *int64            `json:"used_bytes"`
+	AllowanceBytes       int64             `json:"allowance_bytes,omitempty"`
+	CoveragePct          float64           `json:"coverage_pct"`
 	Since                int64             `json:"since"`
 	TodaySince           int64             `json:"today_since"`
 	BurnDays             int               `json:"burn_days"`
@@ -1554,11 +1554,18 @@ func cudyCycleStart(now time.Time, day int) time.Time {
 	return start
 }
 
-func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, now time.Time, since int64, days int) cudyDeviceUsageResponse {
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
-	end := now.Add(-15 * time.Minute).Truncate(time.Hour).Unix()
-	burnStart := end - int64(days)*24*cudyDeviceHour
-	resp := cudyDeviceUsageResponse{Since: since, TodaySince: today, BurnDays: days, Devices: []cudyDeviceUsage{}}
+func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, now time.Time, cycle cudyActiveCycle, days int) cudyDeviceUsageResponse {
+	since := cycle.StartTS
+	reference := cudyUsageEnd(cycle, now.Unix())
+	end := min(reference, now.Add(-15*time.Minute).Truncate(time.Hour).Unix())
+	var today int64
+	if cycle.EndTS == nil {
+		today = max(since, time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix())
+	}
+	burnStart := cudyBurnStart(since, reference, days)
+	resp := cudyDeviceUsageResponse{CycleID: cycle.ID, Since: since, End: reference, WindowStart: burnStart,
+		AllowanceBytes: cycle.AllowanceBytes, TodaySince: today, BurnDays: days, Devices: []cudyDeviceUsage{}}
+
 	devices := make(map[string]*cudyDeviceUsage)
 	deviceFor := func(mac string) *cudyDeviceUsage {
 		device := devices[mac]
@@ -1574,16 +1581,14 @@ func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, 
 	var recentHours1, recentHours3 int
 	for _, member := range members {
 		var bucket cudyDeviceBucket
-		if err := json.Unmarshal([]byte(member), &bucket); err != nil || bucket.BucketTS <= resp.LatestBucketTS || bucket.BucketTS >= end {
+		if err := json.Unmarshal([]byte(member), &bucket); err != nil || bucket.BucketTS <= resp.LatestBucketTS || bucket.BucketTS < since || bucket.BucketTS > end-cudyDeviceHour {
 			continue
 		}
 		ts := bucket.BucketTS
 		resp.LatestBucketTS = ts
-		if ts >= since {
-			resp.CycleHours++
-			resp.WANBytes += bucket.WANBytes
-		}
-		if ts >= today {
+		resp.CycleHours++
+		resp.WANBytes += bucket.WANBytes
+		if today != 0 && ts >= today {
 			resp.TodayHours++
 		}
 		if ts >= burnStart {
@@ -1603,11 +1608,9 @@ func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, 
 			if row.ConnType != "" {
 				device.ConnType = row.ConnType
 			}
-			if ts >= since {
-				device.CycleBytes += row.ReconciledBytes
-				resp.TotalReconciledBytes += row.ReconciledBytes
-			}
-			if ts >= today {
+			device.CycleBytes += row.ReconciledBytes
+			resp.TotalReconciledBytes += row.ReconciledBytes
+			if today != 0 && ts >= today {
 				device.TodayBytes += row.ReconciledBytes
 			}
 			if ts >= burnStart {
@@ -1642,6 +1645,15 @@ func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, 
 			}
 		}
 	}
+	if resp.CycleHours > 0 && reference > since {
+		resp.UsedBytes = &resp.WANBytes
+		resp.CoveragePct = float64(int64(resp.CycleHours)*cudyDeviceHour) * 100 / float64(reference-since)
+	}
+	used := resp.UsedBytes
+	if cycle.ClosedUsedBytes != nil {
+		used = cycle.ClosedUsedBytes
+	}
+	resp.ForecastStatus = cudyForecastStatus(used, cycle.AllowanceBytes, int64(resp.BurnHours)*cudyDeviceHour)
 	rate := func(bytes int64, hours int, units float64) *float64 {
 		if hours == 0 {
 			return nil
@@ -1672,6 +1684,23 @@ func summarizeCudyDeviceUsage(members []string, clients map[string]interface{}, 
 	return resp
 }
 
+func collectCudyDeviceUsage(ctx context.Context, cache cudyHistoryReader, cycle cudyActiveCycle, now time.Time, days int) (cudyDeviceUsageResponse, error) {
+	now = now.In(cudyCycleLocation(cycle))
+	end := min(cudyUsageEnd(cycle, now.Unix()), now.Add(-15*time.Minute).Truncate(time.Hour).Unix())
+	start := max(cycle.StartTS, now.Unix()-cudyHistoryRetention)
+	members, err := cudyDeviceMembers(ctx, cache, start, end)
+	if err != nil {
+		return cudyDeviceUsageResponse{}, err
+	}
+	var clients map[string]interface{}
+	if cycle.EndTS == nil {
+		cudyMu.RLock()
+		clients = cudyAreas["clients"]
+		cudyMu.RUnlock()
+	}
+	return summarizeCudyDeviceUsage(members, clients, now, cycle, days), nil
+}
+
 func handleCudyDeviceUsage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -1679,7 +1708,7 @@ func handleCudyDeviceUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().In(cudyBillingLocation)
-	days := 7
+	days := cudyBurnDays
 	if value := r.URL.Query().Get("days"); value != "" {
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 || n > 90 {
@@ -1689,49 +1718,40 @@ func handleCudyDeviceUsage(w http.ResponseWriter, r *http.Request) {
 		days = n
 	}
 	var since int64
-	if value := r.URL.Query().Get("since"); value != "" {
-		ts, err := strconv.ParseInt(value, 10, 64)
+	if r.URL.Query().Has("since") {
+		ts, err := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 		if err != nil || ts <= 0 || ts > now.Unix() {
 			http.Error(w, "invalid since timestamp", http.StatusBadRequest)
 			return
 		}
 		since = ts
 	}
-	if historyCache == nil {
-		http.Error(w, "device usage history unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	if since == 0 {
-		store := cudyStore()
-		cycle, err := loadActiveCudyCycle(ctx, store)
-		if err != nil {
-			http.Error(w, "billing cycle unavailable", http.StatusServiceUnavailable)
+	selected, ok := requestCudyCycle(w, r, ctx)
+	if !ok {
+		return
+	}
+	if selected == nil {
+		if r.URL.Query().Has("until") {
+			http.Error(w, "until is unsupported for device usage; use cycle_id", http.StatusBadRequest)
 			return
 		}
-		if cycle != nil {
-			since = cycle.StartTS
-		} else {
-			cfg := loadCudyConfig(ctx, store, cudyUsageConfigSnapshot())
+		cfg := loadCudyConfig(ctx, cudyStore(), cudyUsageConfigSnapshot())
+		if since == 0 {
 			since = cudyCycleStart(now, cfg.ResetDay).Unix()
 		}
+		selected = &cudyActiveCycle{StartTS: since, AllowanceBytes: cfg.PlanCapBytes}
+	} else {
+		days = cudyBurnDays
 	}
-	end := now.Add(-15 * time.Minute).Truncate(time.Hour).Unix()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
-	start := max(min(since, today, end-int64(days)*24*cudyDeviceHour), now.Add(-90*24*time.Hour).Unix())
-	members, err := historyCache.ZRangeByScore(ctx, cudyDeviceUsageKey, &redis.ZRangeBy{
-		Min: strconv.FormatInt(start, 10),
-		Max: "(" + strconv.FormatInt(end, 10),
-	}).Result()
+
+	out, err := collectCudyDeviceUsage(ctx, cudyHistory(), *selected, now, days)
 	if err != nil {
 		log.Printf("cudy device usage read: %v", err)
 		http.Error(w, "device usage history unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	cudyMu.RLock()
-	clients := cudyAreas["clients"]
-	cudyMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(summarizeCudyDeviceUsage(members, clients, now, since, days))
+	json.NewEncoder(w).Encode(out)
 }

@@ -176,6 +176,8 @@ func main() {
 	http.HandleFunc("/api/cudy/events", handleCudyEvents)
 	http.HandleFunc("/api/cudy/clients/history", handleCudyClientsHistory)
 	http.HandleFunc("/api/cudy/usage", handleCudyUsage)
+	http.HandleFunc("/api/cudy/cycles", handleCudyCycles)
+	http.HandleFunc("/api/cudy/router", handleCudyRouter)
 	http.HandleFunc("/api/cudy/devices/usage", handleCudyDeviceUsage)
 	http.HandleFunc("/api/cudy/config", handleCudyConfig)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
@@ -268,8 +270,14 @@ func handleCudyState(topic string, payload []byte) {
 		delete(body, field)
 	}
 	cudyMu.Lock()
+	if area == "interfaces" {
+		cudyPreviousInterfaces = cudyAreas[area]
+	}
 	cudyAreas[area] = body
 	cudyMu.Unlock()
+	if area == "cellular" || area == "wan" || area == "interfaces" {
+		mirrorCudyRouter()
+	}
 	if area == "clients" {
 		if sample, ok := clientSampleFromState(body); ok {
 			cudyClientRing.add(sample)
@@ -473,7 +481,7 @@ func seriesPoints(ctx context.Context, rdb *redis.Client, series, metricName str
 	return seriesPointsMode(ctx, rdb, series, metricName, startN, endN, "avg")
 }
 
-func seriesPointsMode(ctx context.Context, rdb *redis.Client, series, metricName string, startN, endN int64, mode string) ([]point, error) {
+func seriesPointsMode(ctx context.Context, rdb cudyHistoryReader, series, metricName string, startN, endN int64, mode string) ([]point, error) {
 	rangeSpec := &redis.ZRangeBy{Min: strconv.FormatInt(startN, 10), Max: strconv.FormatInt(endN, 10)}
 	key := seriesKey(series, metricName)
 	if series == "raw" {

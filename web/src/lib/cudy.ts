@@ -15,6 +15,11 @@ export const fmtBytes = (value?: number | null): string => {
   return `${value.toFixed(0)} B`;
 };
 
+export const fmtGiB = (bytes?: number | null): string => {
+  if (bytes == null || !Number.isFinite(bytes)) return '—';
+  return `${(bytes / GB).toLocaleString(undefined, { maximumFractionDigits: 2 })} GiB`;
+};
+
 export const fmtRate = (value?: number | null): string => {
   if (value === undefined || value === null || !Number.isFinite(value)) return '--';
   return `${fmtBytes(value)}/s`;
@@ -70,6 +75,12 @@ export const RSRP_SPEC: SignalSpec = {
 export const RSRQ_SPEC: SignalSpec = {
   label: 'RSRQ', unit: 'dB', min: -25, max: 0, excellent: -10, good: -15, fair: -20,
 };
+export const RSSI_SPEC: SignalSpec = {
+  label: 'RSSI', unit: 'dBm', min: -115, max: -45, excellent: -65, good: -75, fair: -90,
+};
+export const RSSI_CSQ_SPEC: SignalSpec = {
+  label: 'RSSI', unit: 'CSQ', min: 0, max: 31, excellent: 25, good: 20, fair: 12,
+};
 export const SINR_SPEC: SignalSpec = {
   label: 'SINR', unit: 'dB', min: -10, max: 30, excellent: 20, good: 13, fair: 0,
 };
@@ -87,7 +98,7 @@ export const signalState = (value: number | null | undefined, spec: SignalSpec):
   let label = 'Poor';
   let color = '#f87171';
   if (value >= spec.excellent) {
-    label = 'Excellent';
+    label = 'Good';
     color = '#34d399';
   } else if (value >= spec.good) {
     label = 'Good';
@@ -121,20 +132,6 @@ export const carrierMhz = (text?: string | null): number | null => {
   if (!text) return null;
   const match = /(\d+(?:\.\d+)?)\s*MHz/i.exec(text);
   return match ? Number(match[1]) : null;
-};
-
-/** Local-time start of the current billing cycle for a router start day (1-31). */
-export const cycleStartTs = (startDay: number, now = new Date()): number => {
-  const day = Number.isFinite(startDay) ? clamp(Math.floor(startDay), 1, 31) : 1;
-  const make = (year: number, month: number) => {
-    const lastDay = new Date(year, month + 1, 0).getDate();
-    return new Date(year, month, Math.min(day, lastDay), 0, 0, 0, 0);
-  };
-  let start = make(now.getFullYear(), now.getMonth());
-  if (start.getTime() > now.getTime()) {
-    start = make(now.getFullYear(), now.getMonth() - 1);
-  }
-  return Math.floor(start.getTime() / 1000);
 };
 
 /** Pearson correlation for two equal-length series. */

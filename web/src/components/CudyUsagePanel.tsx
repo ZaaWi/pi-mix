@@ -1,343 +1,157 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Database } from 'lucide-react';
-import { CudyCellular, CudyConfig, CudyUsage, CudyUsageConfig, CudyUsageSummary } from '../types';
-import { cycleStartTs, fmtBytes, fmtDuration, GB, readNumber } from '../lib/cudy';
+import { useEffect, useState } from 'react';
+import { Database, ExternalLink } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import type { CudyCellular, CudyCycle, CudyCycleLedger, CudyUsage, CudyUsageConfig } from '../types';
+import { fmtGiB, GB, readNumber } from '../lib/cudy';
+import { CudyDeviceUsagePanel } from './CudyDeviceUsagePanel';
 
-interface CudyUsagePanelProps {
+function cycleDate(ts: number, timezone: string, options: Intl.DateTimeFormatOptions) {
+  return new Intl.DateTimeFormat(undefined, { ...options, timeZone: timezone }).format(ts * 1000);
+}
+
+function CycleChart({ cycle }: { cycle: CudyCycle }) {
+  if (!cycle.daily.length) return <p className="cudy-empty">No daily WAN observations are retained for this cycle.</p>;
+  const first = cycle.daily[0].start_ts;
+  const dayIndex = (ts: number) => Math.round((ts - first) / 86400);
+  const usageByDay = new Map(cycle.daily.map(day => [dayIndex(day.start_ts), day.used_bytes / GB]));
+  const days = Array.from({ length: dayIndex(cycle.daily[cycle.daily.length - 1].start_ts) + 1 }, (_, index) => ({
+    label: cycleDate(first + index * 86400 + 43200, cycle.timezone, { month: 'short', day: 'numeric' }),
+    gib: usageByDay.get(index),
+  }));
+  return (
+    <div className="cudy-cycle-chart" role="img" aria-label={`Daily WAN usage in GiB for ${cycle.label}`}>
+      <ResponsiveContainer key={cycle.id} width="100%" height={205}>
+        <BarChart data={days} margin={{ top: 8, right: 10, bottom: 0, left: 0 }}>
+          <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, .2)" />
+          <XAxis dataKey="label" minTickGap={18} tick={{ fill: '#94a3b8', fontSize: 11 }} />
+          <YAxis width={38} tick={{ fill: '#94a3b8', fontSize: 11 }} />
+          <Tooltip formatter={value => [`${Number(value).toFixed(2)} GiB`, 'WAN usage']}
+            contentStyle={{ background: '#101b2d', borderColor: '#475569', borderRadius: '.5rem' }}
+            cursor={{ fill: 'rgba(56, 189, 248, .1)' }} />
+          <Bar dataKey="gib" name="WAN usage" fill="#38bdf8" maxBarSize={28} radius={[3, 3, 0, 0]} />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function CycleStats({ cycle }: { cycle: CudyCycle }) {
+  const { used_bytes: used, allowance_bytes: allowance } = cycle;
+  const closed = cycle.end_ts != null;
+  const percent = used == null ? null : 100 * used / allowance;
+  const rate = cycle.burn.bytes_per_day;
+  const remaining = cycle.days_remaining;
+  const status = cycle.forecast_status;
+  const forecast = closed ? fmtGiB(used) : status === 'cap_reached' ? 'Cap reached' :
+    status === 'warming_up' ? 'Warming up' : fmtGiB(cycle.projected_end_bytes);
+  return <>
+    <div className="cycle-usage">
+      <div><span className="usage-label">Used / allowance</span><strong>{fmtGiB(used)} / {fmtGiB(allowance)}</strong></div>
+      <span className="cycle-percent">{percent == null ? 'Awaiting usage' : `${percent.toFixed(1)}%`}</span>
+    </div>
+    {percent != null && <progress className={percent >= 100 ? 'cycle-progress is-over' : 'cycle-progress'}
+      max={100} value={Math.min(100, percent)} aria-label="Cycle allowance used" />}
+    <p className="cudy-muted cycle-period">
+      {cycleDate(cycle.start_ts, cycle.timezone, { dateStyle: 'medium', timeStyle: 'short' })}
+      {closed && cycle.end_ts != null && <> to {cycleDate(cycle.end_ts, cycle.timezone, { dateStyle: 'medium', timeStyle: 'short' })}</>}
+      {' · '}{cycle.timezone} · {cycle.coverage_pct.toFixed(1)}% measured coverage
+    </p>
+    <div className="usage-grid">
+      <div className="usage-item"><span className="usage-label">Cycle-scoped burn rate</span>
+        <span className="usage-value">{rate == null ? '—' : `${fmtGiB(rate)}/day`}</span>
+        <span className="usage-hint">Last {Math.min(7, (cycle.burn.end - cycle.burn.start) / 86400).toFixed(1)} days of the cycle</span>
+      </div>
+      <div className="usage-item"><span className="usage-label">{closed ? 'Closing usage' : 'Projected end-of-cycle usage'}</span>
+        <span className="usage-value">{forecast}</span>
+        <span className="usage-hint">{closed ? (cycle.usage_source ? `Source ${cycle.usage_source}` : 'Closing total unavailable') :
+          status === 'warming_up' ? 'Forecast needs 4 measured hours' :
+            status === 'cap_reached' ? 'The allowance was used' : 'At the measured burn rate'}</span>
+      </div>
+      <div className="usage-item"><span className="usage-label">Days remaining</span>
+        <span className="usage-value">{closed ? 'Closed' : `${remaining.toFixed(1)} days`}</span>
+        {!closed && cycle.estimated_end_ts != null && <span className="usage-hint">
+          Estimated end {cycleDate(cycle.estimated_end_ts, cycle.timezone, { month: 'short', day: 'numeric' })}
+        </span>}
+      </div>
+    </div>
+    <div className="cudy-subsection">
+      <h3 className="cudy-subtitle">Daily WAN usage (GiB)</h3>
+      <CycleChart cycle={cycle} />
+      {cycle.daily_unallocated_bytes > 0 && <p className="cudy-muted">
+        {fmtGiB(cycle.daily_unallocated_bytes)} spans gaps in telemetry and is included only in the cycle total.
+      </p>}
+    </div>
+  </>;
+}
+
+export function CudyUsagePanel({ usage, config, cellular }: {
   usage?: CudyUsage;
   config?: CudyUsageConfig;
   cellular?: CudyCellular;
-}
-
-const CAP_STORAGE_KEY = 'pi-mix.cudy.planCapGb';
-const RESET_STORAGE_KEY = 'pi-mix.cudy.resetDay';
-
-const readStored = (key: string): string => {
-  try {
-    return window.localStorage.getItem(key) || '';
-  } catch {
-    return '';
-  }
-};
-
-const writeStored = (key: string, value: string) => {
-  try {
-    if (value.trim() === '') window.localStorage.removeItem(key);
-    else window.localStorage.setItem(key, value);
-  } catch {
-    /* localStorage may be unavailable in private mode */
-  }
-};
-
-export const CudyUsagePanel: React.FC<CudyUsagePanelProps> = ({ usage, config, cellular }) => {
-  const [summary, setSummary] = useState<CudyUsageSummary>({});
-  const [serverConfig, setServerConfig] = useState<CudyConfig>({});
-  const [capInput, setCapInput] = useState<string>(() => readStored(CAP_STORAGE_KEY));
-  const [resetInput, setResetInput] = useState<string>(() => readStored(RESET_STORAGE_KEY));
-  const [configLoaded, setConfigLoaded] = useState(false);
+}) {
+  const [ledger, setLedger] = useState<CudyCycleLedger>();
+  const [selectedID, setSelectedID] = useState('');
   const [error, setError] = useState('');
-  const [configError, setConfigError] = useState('');
-
-  const putConfig = useCallback(async (body: { plan_cap_gb?: number; reset_day?: number }) => {
-    const res = await fetch('/api/cudy/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) throw new Error(res.status === 503 ? 'Config storage is unavailable' : 'Config save failed');
-    const cfg: CudyConfig = await res.json();
-    setServerConfig(cfg);
-    setConfigError('');
-    return cfg;
-  }, []);
-
-  // Load the durable quota config. A browser-local cap from the old UI is
-  // migrated to Redis on first load when the backend has no override.
-  useEffect(() => {
-    const controller = new AbortController();
-    let initial = true;
-    const load = async () => {
-      try {
-        const res = await fetch('/api/cudy/config', { cache: 'no-store', signal: controller.signal });
-        if (!res.ok) throw new Error(res.status === 503 ? 'Config storage is unavailable' : 'Config request failed');
-        const cfg: CudyConfig = await res.json();
-        if (controller.signal.aborted) return;
-        setServerConfig(cfg);
-        setConfigError('');
-        if (!initial) return;
-        initial = false;
-        if (typeof cfg.plan_cap_gb === 'number' && cfg.plan_cap_gb > 0) {
-          setCapInput(String(cfg.plan_cap_gb));
-        } else {
-          const stored = readStored(CAP_STORAGE_KEY);
-          if (stored.trim() !== '') setCapInput(stored);
-        }
-        if (typeof cfg.reset_day === 'number' && cfg.reset_day >= 1) {
-          setResetInput(String(cfg.reset_day));
-        } else {
-          const stored = readStored(RESET_STORAGE_KEY);
-          if (stored.trim() !== '') setResetInput(stored);
-        }
-        setConfigError('');
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setConfigError(err instanceof Error ? err.message : 'Config request failed');
-        }
-      } finally {
-        if (!controller.signal.aborted) setConfigLoaded(true);
-      }
-    };
-    load();
-    const interval = setInterval(load, 60000);
-    return () => {
-      controller.abort();
-      clearInterval(interval);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!configLoaded || configError || serverConfig.active_cycle) return;
-    const gb = Number(capInput);
-    if (!Number.isFinite(gb) || gb <= 0) return;
-    if (serverConfig.plan_cap_gb === gb) return;
-    const timer = setTimeout(() => {
-      putConfig({ plan_cap_gb: gb }).catch((err) => {
-        setConfigError(err instanceof Error ? err.message : 'Config save failed');
-      });
-    }, 600);
-    return () => clearTimeout(timer);
-  }, [capInput, configLoaded, configError, serverConfig.plan_cap_gb, serverConfig.active_cycle, putConfig]);
-
-  useEffect(() => {
-    if (!configLoaded || configError || serverConfig.active_cycle) return;
-    const day = Number(resetInput);
-    if (!Number.isInteger(day) || day < 1 || day > 31) return;
-    if (serverConfig.reset_day === day) return;
-    const timer = setTimeout(() => {
-      putConfig({ reset_day: day }).catch((err) => {
-        setConfigError(err instanceof Error ? err.message : 'Config save failed');
-      });
-    }, 600);
-    return () => clearTimeout(timer);
-  }, [resetInput, configLoaded, configError, serverConfig.reset_day, serverConfig.active_cycle, putConfig]);
-
-  const startDay = useMemo(() => {
-    const configured = serverConfig.reset_day;
-    if (typeof configured === 'number' && configured >= 1 && configured <= 31) return configured;
-    const value = readNumber(config?.start_date);
-    return value && value >= 1 && value <= 31 ? value : 1;
-  }, [serverConfig.reset_day, config?.start_date]);
-  const activeCycle = serverConfig.active_cycle;
-  const ledgerStart = activeCycle?.start_ts;
-  const cycleStart = ledgerStart ?? cycleStartTs(startDay);
 
   useEffect(() => {
     const controller = new AbortController();
-    const load = async () => {
+    async function load() {
       try {
-        const url = ledgerStart ? '/api/cudy/usage?days=7' : `/api/cudy/usage?days=7&since=${cycleStart}`;
-        const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
-        if (!res.ok) throw new Error(res.status === 503 ? 'Usage history unavailable' : 'Usage request failed');
-        const json: CudyUsageSummary = await res.json();
+        const response = await fetch('/api/cudy/cycles', { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('Billing cycle history is unavailable.');
+        const data: CudyCycleLedger = await response.json();
         if (!controller.signal.aborted) {
-          setSummary(json);
+          setLedger(data);
           setError('');
         }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : 'Usage request failed');
-        }
+      } catch {
+        if (!controller.signal.aborted) setError('Billing cycle history is unavailable.');
       }
-    };
-    load();
-    const interval = setInterval(load, 60000);
+    }
+    void load();
+    const timer = setInterval(load, 60000);
     return () => {
+      clearInterval(timer);
       controller.abort();
-      clearInterval(interval);
     };
-  }, [cycleStart, ledgerStart]);
+  }, []);
 
-  const saveCap = (value: string) => {
-    setCapInput(value);
-    writeStored(CAP_STORAGE_KEY, value);
-  };
+  const active = ledger?.active_cycle;
+  const historical = ledger?.cycles.filter(cycle => cycle.end_ts != null) ?? [];
+  const selected = historical.find(cycle => cycle.id === selectedID);
+  const cycle = selected ?? active;
+  const shortLabel = (label: string) => label.replace(/ · [\d.]+ GiB$/, '');
+  const firmware = [
+    ['Modem session', readNumber(cellular?.session_traffic_bytes) ?? readNumber(usage?.current_bytes)],
+    ['Router monthly counter', readNumber(config?.monthly_used_bytes) ?? readNumber(usage?.monthly_bytes)],
+    ['Router lifetime counter', readNumber(config?.total_used_bytes) ?? readNumber(usage?.total_bytes)],
+    ['Router monthly allowance', readNumber(config?.monthly_allowance_bytes)],
+    ['Router monthly limit', readNumber(config?.monthly_limit_bytes)],
+  ] as const;
 
-  const saveReset = (value: string) => {
-    setResetInput(value);
-    writeStored(RESET_STORAGE_KEY, value);
-  };
-
-  const capGb = Number(capInput);
-  const typedCapBytes = Number.isFinite(capGb) && capGb > 0 ? capGb * GB : 0;
-  // The config API already falls back to the router's own limit/allowance.
-  const routerCapBytes = readNumber(config?.total_limit_bytes) ?? readNumber(config?.total_allowance_bytes) ?? 0;
-  const capBytes = activeCycle?.allowance_bytes ?? (typedCapBytes > 0 ? typedCapBytes : routerCapBytes);
-  const cycle = summary.cycle?.start === cycleStart ? summary.cycle : undefined;
-  const burn = summary.burn;
-  const drift = summary.drift;
-
-  const currentTotal = readNumber(usage?.total_bytes) ?? 0;
-  const monthlyBytes = readNumber(usage?.monthly_bytes) ?? 0;
-  const sessionBytes = readNumber(cellular?.session_traffic_bytes) ?? readNumber(usage?.current_bytes) ?? 0;
-  const cycleBytes = cycle?.available ? cycle.delta_bytes ?? 0 : 0;
-  const usageBytes = cycle?.available ? cycleBytes : activeCycle ? null : monthlyBytes;
-  const pct = capBytes > 0 && usageBytes != null ? (usageBytes / capBytes) * 100 : 0;
-  const cycleIncomplete = !!cycle?.available && !!cycle?.start_ts && cycle.start_ts > cycleStart + 3600;
-  const perDay = burn?.bytes_per_day ?? 0;
-  const projected30d = burn?.projected_30d_bytes ?? 0;
-
-  const alert = pct >= 100 ? 100 : pct >= 90 ? 90 : pct >= 80 ? 80 : 0;
-  const remaining = capBytes > 0 && usageBytes != null ? capBytes - usageBytes : 0;
-  const daysToCap = capBytes > 0 && perDay > 0 && usageBytes != null ? remaining / perDay : null;
-
-  const monthlyLimitBytes = readNumber(config?.monthly_limit_bytes) ?? readNumber(config?.monthly_limit) ?? 0;
-  const allowanceBytes = readNumber(config?.monthly_allowance_bytes);
-  const allowanceLabel = allowanceBytes && allowanceBytes > 0
-    ? fmtBytes(allowanceBytes)
-    : config?.monthly_allowance
-      ? `${config.monthly_allowance} ${config.monthly_allowance_unit || ''}`.trim()
-      : '--';
-
-  return (
-    <section className="glass glass-panel cudy-section">
-      <div className="cudy-section-head">
-        <div className="cudy-section-title">
-          <Database color="#38bdf8" />
-          Data usage & burn rate
-        </div>
-        <span className="cudy-muted">
-          {usage?.ts ? `updated ${new Date(usage.ts * 1000).toLocaleTimeString()}` : 'waiting for usage state'}
-        </span>
+  return <>
+    <section className="glass glass-panel cudy-section" aria-labelledby="cudy-cycle-title">
+      <div className="cudy-section-head cudy-cycle-header">
+        <h2 className="cudy-section-title" id="cudy-cycle-title"><Database color="#38bdf8" aria-hidden="true" />Plan &amp; Billing Cycle</h2>
+        <a className="cudy-labops-link" href="https://labops.pi">Managed in LabOps <ExternalLink size={13} aria-hidden="true" /></a>
       </div>
-
-      {alert > 0 && (
-        <div className={`usage-alert usage-alert-${alert}`}>
-          <AlertTriangle size={16} />
-          {alert >= 100
-            ? 'Plan cap reached for this cycle.'
-            : `${alert}% of the dashboard plan cap used this cycle.`}
-        </div>
-      )}
-
-      <div className="usage-grid">
-        <div className="usage-item">
-          <span className="usage-label">Since modem connection</span>
-          <span className="usage-value">{fmtBytes(sessionBytes)}</span>
-          <span className="usage-hint">cellular upload + download since the PDP connection was established</span>
-        </div>
-        <div className="usage-item">
-          <span className="usage-label">Router monthly counter</span>
-          <span className="usage-value">{fmtBytes(monthlyBytes)}</span>
-          <span className="usage-hint">“Monthly Traffic” on the router statistics page</span>
-        </div>
-        <div className="usage-item">
-          <span className="usage-label">Router total</span>
-          <span className="usage-value">{fmtBytes(currentTotal)}</span>
-          <span className="usage-hint">lifetime counter</span>
-        </div>
-        <div className="usage-item">
-          <span className="usage-label">This cycle (tracked)</span>
-          <span className="usage-value">{cycle?.available ? fmtBytes(cycleBytes) : '--'}</span>
-          <span className="usage-hint">
-            {cycle?.available
-              ? `${cycle.reset ? 'counter reset · ' : ''}since ${new Date((cycle.start_ts || cycleStart) * 1000).toLocaleDateString()}${cycleIncomplete ? ' (history starts late)' : ''}`
-              : 'history not available yet'}
-          </span>
-        </div>
-        <div className="usage-item">
-          <span className="usage-label">Burn rate (7d)</span>
-          <span className="usage-value">{perDay > 0 ? `${fmtBytes(perDay)}/day` : '--'}</span>
-          <span className="usage-hint">{burn?.available ? `${burn.samples ?? 0} points · ${burn.source ?? ''}` : 'waiting for history'}</span>
-        </div>
-        <div className="usage-item">
-          <span className="usage-label">Projected 30 days</span>
-          <span className="usage-value">{projected30d > 0 ? fmtBytes(projected30d) : '--'}</span>
-          <span className="usage-hint">from the same observed delta</span>
-        </div>
-        <div className="usage-item">
-          <span className="usage-label">Router limit</span>
-          <span className="usage-value">{monthlyLimitBytes > 0 ? fmtBytes(monthlyLimitBytes) : 'No enforced limit'}</span>
-          <span className="usage-hint">
-            stats {config?.monthly_stats_enabled ? 'enabled' : 'disabled'} · allowance {allowanceLabel} {!config?.monthly_stats_enabled ? '(inactive)' : ''}
-          </span>
-        </div>
-      </div>
-
-      {activeCycle ? <div className="plan-cap">
-        <strong>{activeCycle.label}</strong>
-        <span>Started {new Date(cycleStart * 1000).toLocaleString(undefined, { timeZone: activeCycle.timezone })} ({activeCycle.timezone})</span>
-        <span className="cudy-muted">Managed in LabOps</span>
-      </div> : <div className="plan-cap">
-        <label className="plan-cap-label" htmlFor="plan-cap-input">
-          Dashboard plan cap
-          <input
-            id="plan-cap-input"
-            type="number"
-            min="1"
-            step="1"
-            inputMode="decimal"
-            placeholder="e.g. 1024"
-            value={capInput}
-            onChange={(event) => saveCap(event.target.value)}
-          />
-          GB
-        </label>
-        <label className="plan-cap-label" htmlFor="reset-day-input">
-          Cycle start day
-          <input
-            id="reset-day-input"
-            type="number"
-            min="1"
-            max="31"
-            step="1"
-            inputMode="numeric"
-            placeholder="1"
-            value={resetInput}
-            onChange={(event) => saveReset(event.target.value)}
-          />
-        </label>
-        <span className="cudy-muted">
-          saved to the API (Redis){serverConfig.source ? ` · source ${serverConfig.source}` : ''} · localStorage fallback
-        </span>
-      </div>}
-
-      {capBytes > 0 && usageBytes != null && (
-        <div className="cap-progress-wrap">
-          <div className="cap-progress">
-            <div
-              className={`cap-progress-fill ${pct >= 100 ? 'over' : pct >= 90 ? 'warn' : ''}`}
-              style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
-            />
-          </div>
-          <div className="cap-progress-meta">
-            <span>
-              {fmtBytes(usageBytes)} of {fmtBytes(capBytes)} ({pct.toFixed(1)}%)
-            </span>
-            <span>
-              {daysToCap === null
-                ? 'projection unavailable'
-                : daysToCap <= 0
-                  ? 'cap already reached'
-                  : `cap reached in ~${fmtDuration(daysToCap * 86400)} at the 7d burn rate`}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {drift?.available && (
-        <div className={`usage-drift${drift.within_tolerance === false ? ' usage-drift-warn' : ''}`}>
-          <span className="cudy-muted">
-            {drift.within_tolerance === false
-              ? 'Counter drift exceeds poll/rounding tolerance'
-              : 'Counter drift within poll/rounding tolerance'}
-            : router total {fmtBytes(drift.router_total_bytes)} vs telemetry {fmtBytes(drift.telemetry_total_bytes)}
-            {' '}({drift.pct !== undefined ? `${drift.pct.toFixed(2)}%` : '--'})
-            {drift.skew_seconds !== undefined ? ` · ${drift.skew_seconds}s poll skew` : ''}
-          </span>
-        </div>
-      )}
-
-      {(error || configError) && <div className="cudy-empty">{error || configError}</div>}
+      {active && <label className="cudy-cycle-picker">
+        <span>Billing cycle</span>
+        <select value={selected?.id ?? ''} onChange={event => setSelectedID(event.target.value)}>
+          <option value="">Current Cycle · {shortLabel(active.label)}</option>
+          {historical.map(item => <option key={item.id} value={item.id}>{shortLabel(item.label)}</option>)}
+        </select>
+      </label>}
+      {error && <p className="cudy-empty" role="status">{error}</p>}
+      {!cycle && !error && <p className="cudy-empty">Loading billing cycles…</p>}
+      {cycle && <CycleStats cycle={cycle} />}
+      <details className="cudy-firmware">
+        <summary>Live router firmware counters</summary>
+        <dl className="info-grid">
+          {firmware.map(([name, value]) => <div className="info-row" key={name}><dt>{name}</dt><dd>{fmtGiB(value)}</dd></div>)}
+        </dl>
+      </details>
     </section>
-  );
-};
+    {cycle && <CudyDeviceUsagePanel cycle={cycle} />}
+  </>;
+}

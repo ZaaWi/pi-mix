@@ -1,15 +1,20 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Layers, Radio, Signal } from 'lucide-react';
-import { CudyCellular, CudyInterfaceStats } from '../types';
+import { CudyCellular, CudyInterfaceStats, CudyRouterTelemetry } from '../types';
 import {
   RSRP_SPEC,
   RSRQ_SPEC,
+  RSSI_SPEC,
+  RSSI_CSQ_SPEC,
   SINR_SPEC,
   SignalSpec,
   carrierMhz,
   clamp,
   decodeCellId,
   fmtDuration,
+  fmtGiB,
+  fmtRate,
+  fmtAgo,
   signalState,
 } from '../lib/cudy';
 
@@ -47,6 +52,32 @@ const SignalGauge: React.FC<{ spec: SignalSpec; value?: number | null }> = ({ sp
 const normalizeCarrier = (text?: string | null): string => (text || '').replace(/\s+/g, ' ').trim();
 
 export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interfaces, cellSinceTs, simSlot }) => {
+  const [router, setRouter] = useState<CudyRouterTelemetry>();
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const response = await fetch('/api/cudy/router', { signal: controller.signal, cache: 'no-store' });
+        if (response.ok) {
+          const snapshot: CudyRouterTelemetry = await response.json();
+          if (!controller.signal.aborted) setRouter(snapshot);
+        }
+      } catch {
+        // The retained cellular state still supplies the RF readings.
+      }
+    }
+    void load();
+    const timer = setInterval(load, 15000);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+    };
+  }, []);
+
+  const interfaceNames = { cellular: 'Cellular WAN', lan: 'LAN', wlan24: '2.4 GHz Wi-Fi', wlan5: '5 GHz Wi-Fi' };
+  const interfaceFresh = !!router?.interfaces_ts && Date.now() / 1000 - router.interfaces_ts <= 180;
+  const rssi = router ? router.rssi : cellular?.rssi === 99 ? null : cellular?.rssi;
+  const rssiSpec = router?.rssi_unit === 'CSQ' || (!router && rssi != null && rssi >= 0) ? RSSI_CSQ_SPEC : RSSI_SPEC;
   const decoded = decodeCellId(cellular?.cell_id, cellular?.cell_id_num);
   const sccList = useMemo(() => {
     const list = cellular?.scc_list?.length ? cellular.scc_list : cellular?.scc ? [cellular.scc] : [];
@@ -100,7 +131,7 @@ export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interf
       <div className="cudy-section-head">
         <div className="cudy-section-title">
           <Signal color="#38bdf8" />
-          Radio signal
+          Cudy LT18 Router Health &amp; Link
         </div>
         <div className="health-badge" style={{ borderColor: health.color, color: health.color }}>
           Link health {health.score}/100 · {health.label}
@@ -108,9 +139,10 @@ export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interf
       </div>
 
       <div className="signal-grid">
-        <SignalGauge spec={RSRP_SPEC} value={cellular?.rsrp} />
-        <SignalGauge spec={RSRQ_SPEC} value={cellular?.rsrq} />
-        <SignalGauge spec={SINR_SPEC} value={cellular?.sinr} />
+        <SignalGauge spec={RSRP_SPEC} value={router?.rsrp ?? cellular?.rsrp} />
+        <SignalGauge spec={RSRQ_SPEC} value={router?.rsrq ?? cellular?.rsrq} />
+        <SignalGauge spec={rssiSpec} value={rssi} />
+        <SignalGauge spec={SINR_SPEC} value={router?.sinr ?? cellular?.sinr} />
       </div>
 
       <div className="cudy-subsection">
@@ -155,8 +187,10 @@ export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interf
           </div>
           <div className="info-row"><dt>SIM</dt><dd>{cellular?.sim || (simSlot ? `SIM ${simSlot}` : '--')}</dd></div>
           <div className="info-row"><dt>Modem firmware</dt><dd className="mono">{cellular?.modem_version || '--'}</dd></div>
-          <div className="info-row"><dt>Network / mode</dt><dd>{[cellular?.network_type, cellular?.mode].filter(Boolean).join(' · ') || '--'}</dd></div>
-          <div className="info-row"><dt>Connected time</dt><dd>{fmtDuration(cellular?.connected_seconds)}</dd></div>
+          <div className="info-row"><dt>Carrier</dt><dd>{router?.carrier || cellular?.network_type || '—'}</dd></div>
+          <div className="info-row"><dt>Network mode</dt><dd>{router?.network_mode || cellular?.mode || '—'}</dd></div>
+          <div className="info-row"><dt>WAN link</dt><dd>{router?.wan_connected == null ? '—' : router.wan_connected ? 'Connected' : 'Offline'}</dd></div>
+          <div className="info-row"><dt>Modem session uptime</dt><dd>{fmtDuration(router?.session_uptime ?? cellular?.connected_seconds)}</dd></div>
           <div className="info-row">
             <dt>Time on current cell</dt>
             <dd>{cellSince ? fmtDuration(Math.floor(Date.now() / 1000) - cellSince) : '--'}</dd>
@@ -167,6 +201,33 @@ export const CudyRadioPanel: React.FC<CudyRadioPanelProps> = ({ cellular, interf
             <dd className="mono">{sccList.length > 0 ? sccList.join(' · ') : 'None'}</dd>
           </div>
         </dl>
+      </div>
+      <div className="cudy-subsection">
+        <div className="cudy-section-head">
+          <h3 className="cudy-subtitle">Interface traffic</h3>
+          {router?.interfaces_ts ? <span className="cudy-muted">Sampled {fmtAgo(router.interfaces_ts)}</span> : null}
+        </div>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr>
+              <th scope="col">Interface</th>
+              <th scope="col" className="num">Received</th>
+              <th scope="col" className="num">Sent</th>
+              <th scope="col" className="num">RX rate</th>
+              <th scope="col" className="num">TX rate</th>
+            </tr></thead>
+            <tbody>{Object.entries(interfaceNames).map(([key, name]) => {
+              const sample = router?.interfaces[key];
+              return <tr key={key}>
+                <th scope="row">{name}</th>
+                <td className="num">{fmtGiB(sample?.rx_bytes)}</td>
+                <td className="num">{fmtGiB(sample?.tx_bytes)}</td>
+                <td className="num">{interfaceFresh ? fmtRate(sample?.rx_bytes_per_second) : '—'}</td>
+                <td className="num">{interfaceFresh ? fmtRate(sample?.tx_bytes_per_second) : '—'}</td>
+              </tr>;
+            })}</tbody>
+          </table>
+        </div>
       </div>
     </section>
   );

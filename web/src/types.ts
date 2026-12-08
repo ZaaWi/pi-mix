@@ -262,3 +262,70 @@ export interface SensorData {
   };
   cudy?: CudyState;
 }
+
+export interface CudyCycle {
+  id: string;
+  label: string;
+  start_ts: number;
+  end_ts: number | null;
+  timezone: string;
+  allowance_bytes: number;
+  used_bytes: number | null;
+  coverage_pct: number;
+  usage_source?: string;
+  daily: { start_ts: number; used_bytes: number }[];
+  daily_unallocated_bytes: number;
+  burn: { start: number; end: number; bytes_per_day?: number; coverage_seconds: number };
+  forecast_status: 'ready' | 'warming_up' | 'cap_reached';
+  estimated_end_ts: number | null;
+  projected_end_bytes: number | null;
+  days_remaining: number;
+  device_usage?: {
+    cycle_hours: number;
+    today_hours: number;
+    burn_hours: number;
+    wan_bytes: number;
+    devices: {
+      mac: string;
+      hostname: string;
+      conn_type: string;
+      online: boolean;
+      cycle_gb: number;
+      today_gb: number;
+      burn_rate_gb_day: number | null;
+      wan_share_pct: number;
+    }[];
+  };
+}
+
+export interface CudyCycleLedger {
+  version: number;
+  active_cycle: CudyCycle;
+  cycles: CudyCycle[];
+}
+
+export interface CudyRouterTelemetry {
+  model: string;
+  ts: number;
+  interfaces_ts: number;
+  rssi: number | null;
+  rssi_unit?: 'CSQ' | 'dBm';
+  rsrp: number | null;
+  rsrq: number | null;
+  sinr: number | null;
+  carrier: string;
+  network_mode: string;
+  band: number | null;
+  ca_active: boolean | null;
+  ca_count: number | null;
+  pci: number | null;
+  cell_id: string;
+  session_uptime: number | null;
+  wan_connected: boolean | null;
+  interfaces: Record<string, {
+    rx_bytes: number | null;
+    tx_bytes: number | null;
+    rx_bytes_per_second: number | null;
+    tx_bytes_per_second: number | null;
+  }>;
+}

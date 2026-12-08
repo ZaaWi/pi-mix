@@ -961,18 +961,18 @@ func TestCudyDeviceUsageSummary(t *testing.T) {
 			"mac": "aa-bb-cc-dd-ee-ff", "hostname": "new", "ip": "192.0.2.2", "conn_type": "Wired",
 		}},
 	}
-	out := summarizeCudyDeviceUsage(members, clients, now, today+3600, 7)
-	if out.WANBytes != 6*gib || out.TotalReconciledBytes != out.WANBytes || out.CycleHours != 2 || out.TodayHours != 3 || out.BurnHours != 4 || len(out.Devices) != 2 {
+	out := summarizeCudyDeviceUsage(members, clients, now, cudyActiveCycle{StartTS: today + 3600}, 7)
+	if out.WANBytes != 6*gib || out.TotalReconciledBytes != out.WANBytes || out.CycleHours != 2 || out.TodayHours != 2 || out.BurnHours != 2 || len(out.Devices) != 2 {
 		t.Fatalf("unexpected household summary: %+v", out)
 	}
 	device := out.Devices[0]
 	if device.MAC != mac || device.Hostname != "new" || device.ConnType != "Wired" || device.IP != "192.0.2.2" || !device.Online {
 		t.Fatalf("missing live enrichment: %+v", device)
 	}
-	if device.TodayGB != 4 || device.CycleGB != 3 || device.WANSharePct != 50 || *device.BurnRateGBDay != 36 {
+	if device.TodayGB != 3 || device.CycleGB != 3 || device.WANSharePct != 50 || *device.BurnRateGBDay != 36 {
 		t.Fatalf("unexpected usage for %s: %+v", mac, device)
 	}
-	if *device.RecentMBPerHour["last_1h"] != 2048 || *device.RecentMBPerHour["last_3h"] != 4096.0/3 {
+	if *device.RecentMBPerHour["last_1h"] != 2048 || *device.RecentMBPerHour["last_3h"] != 1536 {
 		t.Fatalf("unexpected recent rates: %v", device.RecentMBPerHour)
 	}
 }

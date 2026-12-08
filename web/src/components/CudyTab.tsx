@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Gauge,
@@ -14,7 +14,6 @@ import { CudyCorrelation } from './CudyCorrelation';
 import { CudyRadioPanel } from './CudyRadioPanel';
 import { CudyTimeline } from './CudyTimeline';
 import { CudyUsagePanel } from './CudyUsagePanel';
-import { CudyDeviceUsagePanel } from './CudyDeviceUsagePanel';
 import { CudyEvent, CudyEventSummary, CudyInterfaceStats, CudyState } from '../types';
 import { fmtBytes, fmtCount, fmtDuration, fmtRate } from '../lib/cudy';
 
@@ -128,42 +127,8 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
     return Array.from(byId.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
   }, [storedEvents, liveEvents]);
 
-  const ifaceTs = typeof interfaces?.ts === 'number' ? interfaces.ts : 0;
-  const ifaceEntries = useMemo(() => {
-    const entries: [string, CudyInterfaceStats][] = [];
-    if (interfaces) {
-      for (const [name, stats] of Object.entries(interfaces)) {
-        if (name === 'ts' || typeof stats !== 'object' || stats === null) continue;
-        entries.push([name, stats as CudyInterfaceStats]);
-      }
-    }
-    return entries.sort((a, b) => interfaceLabel(a[0], a[1]).localeCompare(interfaceLabel(b[0], b[1])));
-  }, [interfaces]);
-
-  // Live throughput derived from consecutive retained interface snapshots.
-  const prevSnapshot = useRef<{ ts: number; stats: Record<string, CudyInterfaceStats> } | null>(null);
-  const [ifaceRates, setIfaceRates] = useState<Record<string, { rx: number; tx: number }>>({});
-
-  useEffect(() => {
-    if (!ifaceTs || ifaceEntries.length === 0) return;
-    const prev = prevSnapshot.current;
-    if (prev && ifaceTs > prev.ts) {
-      const dt = ifaceTs - prev.ts;
-      const next: Record<string, { rx: number; tx: number }> = {};
-      for (const [name, stats] of ifaceEntries) {
-        const before = prev.stats[name];
-        if (!before) continue;
-        const rx = (stats.rxbytes ?? 0) - (before.rxbytes ?? 0);
-        const tx = (stats.txbytes ?? 0) - (before.txbytes ?? 0);
-        // A negative delta means the counter reset; report zero instead.
-        next[name] = { rx: rx >= 0 ? rx / dt : 0, tx: tx >= 0 ? tx / dt : 0 };
-      }
-      setIfaceRates(next);
-    }
-    const snapshot: Record<string, CudyInterfaceStats> = {};
-    for (const [name, stats] of ifaceEntries) snapshot[name] = stats;
-    prevSnapshot.current = { ts: ifaceTs, stats: snapshot };
-  }, [ifaceTs, ifaceEntries]);
+  const ifaceEntries = Object.entries(interfaces ?? {})
+    .filter((entry): entry is [string, CudyInterfaceStats] => typeof entry[1] === 'object' && entry[1] != null);
 
   const wired = clients.filter(c => (c.conn_type || '').toLowerCase().includes('wired')).length;
   const wirelessClients = clients.length - wired;
@@ -232,26 +197,19 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
         />
       </div>
 
+      <CudyUsagePanel usage={usage} config={usageConfig} cellular={cellular} />
       <CudyRadioPanel
         cellular={cellular}
         interfaces={interfaces}
         cellSinceTs={eventSummary.cell_since_ts}
         simSlot={usageConfig.sim_slot}
       />
-      <CudyUsagePanel usage={usage} config={usageConfig} cellular={cellular} />
-      <CudyDeviceUsagePanel />
       <CudyClientsPanel clients={clients} totalClients={clientTotal} truncated={clientsState?.truncated} />
       <CudyCorrelation />
       <CudyTimeline events={events} cellular={cellular} summary={eventSummary} />
 
-      <section className="glass glass-panel cudy-section">
-        <div className="cudy-section-head">
-          <div className="cudy-section-title">
-            <Router color="#a78bfa" />
-            Network interfaces
-          </div>
-          <span className="cudy-muted">cumulative counters · live rate from consecutive snapshots</span>
-        </div>
+      <details className="glass glass-panel cudy-section cudy-firmware">
+        <summary>Raw network interface counters</summary>
         {ifaceEntries.length > 0 ? (
           <div className="table-wrap">
             <table className="data-table">
@@ -264,8 +222,6 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
                   <th className="num">TX pkts</th>
                   <th className="num">RX errs</th>
                   <th className="num">TX errs</th>
-                  <th className="num">RX/s</th>
-                  <th className="num">TX/s</th>
                 </tr>
               </thead>
               <tbody>
@@ -278,8 +234,6 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
                     <td className="num">{fmtCount(stats.txpkts)}</td>
                     <td className="num" title={`RX drops: ${fmtCount(stats.rxdrop)}`}>{fmtCount(stats.rxerrs)}</td>
                     <td className="num" title={`TX drops: ${fmtCount(stats.txdrop)}`}>{fmtCount(stats.txerrs)}</td>
-                    <td className="num">{fmtRate(ifaceRates[name]?.rx)}</td>
-                    <td className="num">{fmtRate(ifaceRates[name]?.tx)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -288,7 +242,7 @@ export const CudyTab: React.FC<CudyTabProps> = ({ cudy, liveEvents = [] }) => {
         ) : (
           <div className="cudy-empty">No interface snapshot yet.</div>
         )}
-      </section>
+      </details>
 
       <section className="glass glass-panel cudy-section">
         <div className="cudy-section-head">
