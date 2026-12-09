@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: ir
-        image: mhmdzawi/pi-mix-ir:29ae7d0ec1dbe9629fd1f9193441ff42781a33a8
+        image: mhmdzawi/pi-mix-ir:806dad93d8debd685df44b366e9c42c326eed7e9
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
