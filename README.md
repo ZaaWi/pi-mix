@@ -27,13 +27,16 @@ Root cause: the ingestor used a persistent MQTT session (`SetCleanSession(false)
 
 - `agents/`, `web/`, `firmware/`: application source.
 - `k8s/`: sensor application manifests and encrypted credentials.
-- `infrastructure/database/` is deprecated. The live Argo CD `database` Application still syncs this path from `feat/db-ingestor`. Keep it until Stage 4 publishes `pi-cluster` and switches the Application source.
+- `infrastructure/database/` is deprecated. The Stage 4 `database` Application is declared in `pi-cluster` and owns PostgreSQL and Redis.
 - `agents/ingestor/migrations/`: explicitly applied database schema and upgrades. Runtime writers do not have DDL privileges.
 - `ops/`: recovery, credential provisioning and manual firmware job. Firmware is flashed explicitly, never as an automatic sync hook.
 
 GitHub Actions tests all Go services, Python publishers and the typed dashboard build before publishing images. Vaio workloads have amd64 and arm64 images. One manifest commit updates all images together only after every build succeeds. Hardware services use Recreate to avoid simultaneous UART/GPIO/MQTT ownership.
 
-Credentials are cluster-scoped SealedSecrets. To provision or reseal, run `ops/provision-credentials.py --cert <public-cert.pem> --kubeseal <binary>` locally. It reuses existing secrets and writes only encrypted manifests to Git. Configure the PostgreSQL role/schema before switching the writer. Do not apply the Vaio history manifests over an existing Pi installation until its data has been copied to the new PVCs.
+Runtime credentials use strict-scope SealedSecrets from private `homelab-secrets`.
+Configure the PostgreSQL role and schema before switching the writer. On a
+fresh Vaio installation, restore any existing history to the new PVCs before
+starting the workloads.
 
 Shared database access is allowed from `database`, `iot`, and namespaces labeled `homelab/database-access=true`; authentication still applies. MQTT permits only authenticated traffic: `pi/#` (read/write) and `cudy/#` (read for the ingestor, write-only for the router collector). UART mutation RPCs require `bridge-control`; read RPCs are restricted by a NetworkPolicy to sensor agents and the manual flasher.
 
@@ -48,13 +51,13 @@ The Cudy LT18 4G router is read-only scraped by the `cudy-collector` (separate r
 
 ### Billing cycle ownership
 
-Apply `agents/ingestor/migrations/004_cudy_cycles.sql` as the database administrator before rolling out the new ingestor. PostgreSQL owns active and historical cycles and stores caps as decimal GB with exact byte precision. On its first start, the ingestor imports the existing LabOps ledger from `pi-mix:cudy:cycles` when present. Verify that the legacy mirror contains the cycles to transfer before rollout. The ingestor restores its Redis snapshots from PostgreSQL at startup and during maintenance. The API reads `pi-mix:cudy:cycles:canonical` so a legacy LabOps publish cannot undo a pi-mix change. Stage 4 retires the LabOps publisher.
+Apply `agents/ingestor/migrations/004_cudy_cycles.sql` as the database administrator before rolling out the new ingestor. PostgreSQL owns active and historical cycles and stores caps as decimal GB with exact byte precision. On its first start, the ingestor imports the existing LabOps ledger from `pi-mix:cudy:cycles` when present. Verify that the legacy mirror contains the cycles to transfer before rollout. The ingestor restores its Redis snapshots from PostgreSQL at startup and during maintenance. The API reads `pi-mix:cudy:cycles:canonical` so a legacy LabOps publish cannot undo a pi-mix change. Backops reads the canonical ledger over HTTP.
 
 The dashboard starts and edits cycles through `POST /api/cudy/cycles` and `PUT /api/cudy/cycles/{id}`. Requests express allowances in bytes and timestamps as Unix seconds. Renewal closes the active cycle at the new cycle's start. For an active cycle, legacy `PUT /api/cudy/config` updates the allowance in GiB and the projected reset day. A zero cap leaves the active cycle's required allowance in place. Legacy config continues to accept zero to clear the cap override when there is no active cycle.
 
 LabOps can read `GET /api/internal/rollup-health` from the in-cluster API Service. It returns the age of the oldest dirty hour, the count of series with dirty hours, and the timestamp and value of each stream's latest raw sample. A sample is stale after 15 minutes or when absent. For event-driven streams, this indicates sample age. The dashboard ingress does not route the internal endpoint.
 
-The tracked secret examples are under `ops/secret-examples/`, outside the recursive Argo CD manifest path. Stage 4 moves the encrypted copies to `homelab-secrets` after its Argo CD source is ready.
+Credential examples are under `ops/secret-examples/` and excluded from the recursive Argo CD manifest path.
 
 ## Verification and backups
 

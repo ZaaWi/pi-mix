@@ -17,4 +17,14 @@ agents/api-server/api-server
 kubeconfig*
 .local/
 .DS_Store
+
+*.p12
+*.pfx
+
+.envrc
+*.crt
+*secret*.yaml
+*secret*.yml
+*sealed*.yaml
+*sealed*.yml
 !*.example.yaml
