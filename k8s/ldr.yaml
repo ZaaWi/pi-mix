@@ -4,6 +4,9 @@ metadata:
   name: ldr
   namespace: iot
   labels:
+    app.kubernetes.io/name: ldr
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: ldr
 spec:
   replicas: 1

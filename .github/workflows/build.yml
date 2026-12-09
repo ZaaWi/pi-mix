@@ -30,7 +30,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           psql "$TEST_PG_DSN" -v ON_ERROR_STOP=1 -c 'CREATE ROLE pi_mix_writer'
-          psql "$TEST_PG_DSN" -v ON_ERROR_STOP=1 -f agents/ingestor/migrations/000_sensor_schema.sql -f agents/ingestor/migrations/001_reliable_ingestion.sql -f agents/ingestor/migrations/002_cudy_device_usage.sql
+          psql "$TEST_PG_DSN" -v ON_ERROR_STOP=1 \
+            -f agents/ingestor/migrations/000_sensor_schema.sql \
+            -f agents/ingestor/migrations/001_reliable_ingestion.sql \
+            -f agents/ingestor/migrations/002_cudy_device_usage.sql \
+            -f agents/ingestor/migrations/003_cudy_wan_usage.sql \
+            -f agents/ingestor/migrations/004_cudy_cycles.sql
       - uses: actions/setup-go@v5
         with:
           go-version-file: agents/ingestor/go.mod
@@ -92,7 +97,11 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, re
           for p in list(pathlib.Path('k8s').rglob('*.yaml'))+[pathlib.Path('ops/firmware-flasher.yaml')]:
-              p.write_text(re.sub(r'(image: mhmdzawi/pi-mix-[a-z0-9-]+:)[^\s]+',lambda m:m[1]+os.environ['IMAGE_SHA'],p.read_text()))
+              original = p.read_text()
+              updated = re.sub(r'(^[ \t]*image:[ \t]*(?:docker\.io/)?mhmdzawi/pi-mix-[a-z0-9-]+:)[\w.-]+',
+                               lambda m: m[1] + os.environ['IMAGE_SHA'], original, flags=re.MULTILINE)
+              if updated != original:
+                  p.write_text(updated)
           PY
           git config user.name 'pi-mix CI'
           git config user.email 'ci@pi-mix'

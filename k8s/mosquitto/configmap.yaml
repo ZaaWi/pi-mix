@@ -3,6 +3,10 @@ kind: ConfigMap
 metadata:
   name: mosquitto-config
   namespace: iot
+  labels:
+    app.kubernetes.io/name: mosquitto-config
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 data:
   mosquitto.conf: 'listener 1883
 

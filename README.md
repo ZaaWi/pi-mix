@@ -5,7 +5,7 @@ A two-node home-lab sensor pipeline. The Pi reads Arduino DHT11/LDR over UART at
 | Node | Services | Storage |
 | --- | --- | --- |
 | Pi (`the-bear`) | UART bridge, DHT11/LDR/IR/BLE agents, MQTT, API, dashboard | Live state and bounded queues in RAM; no sensor history volumes |
-| Vaio (`vaio-server`) | PostgreSQL, Redis, db-ingestor, VictoriaMetrics, vmagent | Local-path PVCs on HDD |
+| Vaio (`vaio-server`) | PostgreSQL, Redis, db-ingestor | Local-path PVCs on HDD |
 
 PostgreSQL is shared infrastructure, independent of this sensor application. Sensors use the dedicated `pi_mix` database and restricted `pi_mix_writer` role. Other projects should have their own databases and roles. Redis is an expendable shared cache: each project gets an ACL user and key prefix. The API caches successful history queries for 20 seconds under `pi-mix:history:*`; cache failure falls back to VictoriaMetrics.
 
@@ -27,7 +27,7 @@ Root cause: the ingestor used a persistent MQTT session (`SetCleanSession(false)
 
 - `agents/`, `web/`, `firmware/`: application source.
 - `k8s/`: sensor application manifests and encrypted credentials.
-- `infrastructure/database/`: shared PostgreSQL/Redis, access policies and daily HDD backups. Manage separately from the sensor Argo application; shared resources have prune/delete protection.
+- `infrastructure/database/` is deprecated. The live Argo CD `database` Application still syncs this path from `feat/db-ingestor`. Keep it until Stage 4 publishes `pi-cluster` and switches the Application source.
 - `agents/ingestor/migrations/`: explicitly applied database schema and upgrades. Runtime writers do not have DDL privileges.
 - `ops/`: recovery, credential provisioning and manual firmware job. Firmware is flashed explicitly, never as an automatic sync hook.
 
@@ -45,6 +45,16 @@ The Cudy LT18 4G router is read-only scraped by the `cudy-collector` (separate r
 - The broker ACL grants `cudy` a write-only `cudy/#` (collector) and `pi-mix` read access to `cudy/#` (ingestor). The `cudy` MQTT user's password lives in the `mosquitto-auth` SealedSecret — reseal it after adding the user.
 - Counters (byte/packet totals) are stored and rolled up as-is; the `last`/`last_ts` aggregation fields carry the latest counter value. Rate conversion is a dashboard-side concern.
 - The dashboard consumes the retained `cudy/state/*` snapshots plus `/api/cudy/{events,usage,config,clients/history}` for timelines, quota and per-client history.
+
+### Billing cycle ownership
+
+Apply `agents/ingestor/migrations/004_cudy_cycles.sql` as the database administrator before rolling out the new ingestor. PostgreSQL owns active and historical cycles and stores caps as decimal GB with exact byte precision. On its first start, the ingestor imports the existing LabOps ledger from `pi-mix:cudy:cycles` when present. Verify that the legacy mirror contains the cycles to transfer before rollout. The ingestor restores its Redis snapshots from PostgreSQL at startup and during maintenance. The API reads `pi-mix:cudy:cycles:canonical` so a legacy LabOps publish cannot undo a pi-mix change. Stage 4 retires the LabOps publisher.
+
+The dashboard starts and edits cycles through `POST /api/cudy/cycles` and `PUT /api/cudy/cycles/{id}`. Requests express allowances in bytes and timestamps as Unix seconds. Renewal closes the active cycle at the new cycle's start. For an active cycle, legacy `PUT /api/cudy/config` updates the allowance in GiB and the projected reset day. A zero cap leaves the active cycle's required allowance in place. Legacy config continues to accept zero to clear the cap override when there is no active cycle.
+
+LabOps can read `GET /api/internal/rollup-health` from the in-cluster API Service. It returns the age of the oldest dirty hour, the count of series with dirty hours, and the timestamp and value of each stream's latest raw sample. A sample is stale after 15 minutes or when absent. For event-driven streams, this indicates sample age. The dashboard ingress does not route the internal endpoint.
+
+The tracked secret examples are under `ops/secret-examples/`, outside the recursive Argo CD manifest path. Stage 4 moves the encrypted copies to `homelab-secrets` after its Argo CD source is ready.
 
 ## Verification and backups
 

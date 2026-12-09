@@ -4,6 +4,9 @@ metadata:
   name: ingestor
   namespace: database
   labels:
+    app.kubernetes.io/name: ingestor
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: ingestor
 spec:
   replicas: 1

@@ -248,6 +248,12 @@ func seenKey(now time.Time) string  { return "pi-mix:seen:" + now.Format("200601
 
 const markerKey = "pi-mix:initialized"
 
+func publishRollupMetrics(ctx context.Context, rdb *redis.Client) {
+	if err := rdb.Set(ctx, "pi-mix:rollup:metrics", strings.Join(metrics, " "), 0).Err(); err != nil {
+		log.Printf("publish rollup metrics: %v", err)
+	}
+}
+
 type config struct {
 	rawHours float64
 	d15mDays float64
@@ -835,6 +841,11 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
+	cycles := cycleStore{db: db, rdb: rdb}
+	cycleCtx, cancelCycles := context.WithTimeout(ctx, 8*time.Second)
+	publishRollupMetrics(cycleCtx, rdb)
+	cycles.sync(cycleCtx)
+	cancelCycles()
 
 	// Rebuild Redis from PostgreSQL before consuming MQTT. Doing this first
 	// removes the startup race where a QoS1 backlog replay and the backfill
@@ -872,6 +883,9 @@ func main() {
 	client.Connect()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/cudy/cycles", cycles.handleChange)
+	mux.HandleFunc("PUT /internal/cudy/cycles/{id}", cycles.handleChange)
+	mux.HandleFunc("PUT /internal/cudy/config", cycles.handleChange)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -911,6 +925,10 @@ func main() {
 			defer maintBusy.Store(false)
 			mctx, mcancel := context.WithTimeout(maintCtx, 4*time.Minute)
 			defer mcancel()
+			cycleCtx, done := context.WithTimeout(mctx, 8*time.Second)
+			publishRollupMetrics(cycleCtx, rdb)
+			cycles.sync(cycleCtx)
+			done()
 			runMaintenance(mctx, rdb, db, cfg, time.Now())
 		}()
 	}

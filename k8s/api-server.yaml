@@ -4,6 +4,9 @@ metadata:
   name: api-server
   namespace: iot
   labels:
+    app.kubernetes.io/name: api-server
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: api-server
 spec:
   replicas: 1
@@ -79,6 +82,10 @@ kind: Service
 metadata:
   name: api-server
   namespace: iot
+  labels:
+    app.kubernetes.io/name: api-server
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 spec:
   selector:
     app: api-server

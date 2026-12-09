@@ -7,3 +7,14 @@ agents/ingestor/ingestor
 agents/ingestor/db-ingestor
 agents/ir/ir-agent
 agents/api-server/api-server
+
+.env
+.env.*
+*-secret.yaml
+*-secrets.yaml
+*.key
+*.pem
+kubeconfig*
+.local/
+.DS_Store
+!*.example.yaml

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink } from 'lucide-react';
-import type { CudyRouterTelemetry } from '../types';
+import { CudyCycleControls } from './CudyCycleEditor';
+import type { CudyRouterTelemetry, EditableCudyCycle } from '../types';
 import {
   formatWAN, fmtDuration, fmtRate, otherWANUnit, signalState, WAN_UNIT_BYTES,
   RSRP_SPEC, RSRQ_SPEC, RSSI_SPEC, RSSI_CSQ_SPEC, SINR_SPEC,
@@ -31,20 +31,7 @@ interface Device {
   night_burn_bytes_day: number | null;
 }
 
-interface Cycle {
-  id: string;
-  label: string;
-  start_ts: number;
-  end_ts: number | null;
-  timezone: string;
-  allowance_bytes: number;
-  night_window: {
-    enabled: boolean;
-    mode: 'zero_rated' | 'separate_pool';
-    start_time: string;
-    end_time: string;
-    night_allowance_bytes?: number;
-  };
+interface Cycle extends EditableCudyCycle {
   billable_bytes: number | null;
   night_bytes: number | null;
   total_wan_bytes: number | null;
@@ -61,6 +48,7 @@ interface Cycle {
 }
 
 interface Ledger {
+  version: number;
   active_cycle: Cycle | null;
   cycles: Cycle[];
 }
@@ -145,8 +133,8 @@ function DailyChart({ cycle, unit, view }: { cycle: Cycle; unit: WANUnit; view: 
   return <section className="glass glass-panel wan-section" aria-label="Daily WAN usage">
     <h2>Daily WAN usage</h2>
     <div className="wan-chart-legend">
-      <span><i className="wan-billable" /> Billable daytime</span>
-      <span><i className="wan-night" /> Night Window</span>
+      <span><i className="wan-billable" /> {view === 'billable' ? 'Billable usage' : 'Daytime usage'}</span>
+      <span><i className="wan-night" /> {view === 'billable' ? 'Discounted night usage' : 'Night Window'}</span>
       <span><i className="wan-gap" /> Missing collector hours</span>
     </div>
     {cycle.daily.length ? <div className="wan-chart" data-accounting-view={view}>
@@ -164,8 +152,8 @@ function DailyChart({ cycle, unit, view }: { cycle: Cycle; unit: WANUnit; view: 
             return <div key={day.start_ts} className="wan-chart-day" tabIndex={0} aria-label={summary} title={summary}>
               <div className="wan-bar">
                 {day.missing_hours >= .01 && <div className="wan-gap wan-bar-gap" />}
-                <div className="wan-billable" style={{ height: `${day.billable_bytes * 100 / scale}%` }} />
-                <div className="wan-night" style={{ height: `${day.night_bytes * 100 / scale}%` }} />
+                <div className="wan-billable" style={{ height: `${(view === 'billable' ? day.billable_bytes : day.total_bytes - day.night_bytes) * 100 / scale}%` }} />
+                <div className="wan-night" style={{ height: `${(view === 'billable' ? day.total_bytes - day.billable_bytes : day.night_bytes) * 100 / scale}%` }} />
               </div>
               <span className="wan-day-label">{(cycle.daily.length <= 8 || index % 4 === 0) ? label : ''}</span>
             </div>;
@@ -265,6 +253,7 @@ export function CudyV2Tab() {
   const [router, setRouter] = useState<Router>();
   const [diagnostics, setDiagnostics] = useState<Diagnostics>();
   const [error, setError] = useState(false);
+  const [cycleRevision, setCycleRevision] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -285,7 +274,7 @@ export function CudyV2Tab() {
     load();
     const timer = setInterval(load, 60_000);
     return () => { controller.abort(); clearInterval(timer); };
-  }, []);
+  }, [cycleRevision]);
 
   const cycle = selection ? ledger?.cycles.find(item => item.id === selection) : ledger?.active_cycle;
   const night = cycle?.night_window;
@@ -293,9 +282,7 @@ export function CudyV2Tab() {
 
   return <div className="cudy-v2">
     <section className="glass glass-panel wan-section wan-toolbar" aria-label="WAN accounting controls">
-      <div><h2>Router &amp; billing cycles</h2>
-        <a href="https://labops.pi/#/control/cudy-cycles" target="_blank" rel="noreferrer">Manage cycles in LabOps <ExternalLink size={14} /></a>
-      </div>
+      <h2>Router &amp; billing cycles</h2>
       <div className="wan-controls">
         <label>Cycle<select value={selection} onChange={event => setSelection(event.target.value)}>
           <option value="">Active{ledger?.active_cycle ? ` · ${ledger.active_cycle.label}` : ''}</option>
@@ -310,10 +297,12 @@ export function CudyV2Tab() {
           <button type="button" aria-pressed={unit === 'GiB'} onClick={() => switchUnit('GiB')}>GiB (1024³)</button>
         </div>
       </div>
+      {ledger && <CudyCycleControls cycle={cycle} active={ledger.active_cycle} version={ledger.version} unit={unit}
+        onSaved={(id, isActive) => { setSelection(isActive ? '' : id); setCycleRevision(revision => revision + 1); }} />}
     </section>
     {error && <p role="status" className="cudy-muted">Unable to refresh billing cycles.</p>}
     {cycle ? <>
-      {night?.enabled && <p className="cudy-muted wan-night-label">Night Window {night.start_time}–{night.end_time} Africa/Tripoli · {night.mode === 'separate_pool' ? 'Separate pool' : 'Zero-rated'}</p>}
+      {night?.enabled && <p className="cudy-muted wan-night-label">Night Window {night.start_time}–{night.end_time} {cycle.timezone || 'Africa/Tripoli'} · {night.mode === 'separate_pool' ? 'Separate pool' : `${night.discount_pct ?? 100}% discount`}</p>}
       <CycleKPIs cycle={cycle} unit={unit} view={view} />
       <DailyChart cycle={cycle} unit={unit} view={view} />
       <DeviceTable cycle={cycle} unit={unit} view={view} />

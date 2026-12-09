@@ -63,11 +63,14 @@ type cudyNightWindow struct {
 	End            string `json:"end_time"`
 	Mode           string `json:"mode"`
 	AllowanceBytes *int64 `json:"night_allowance_bytes,omitempty"`
+	DiscountPct    *int   `json:"discount_pct,omitempty"`
 }
 
 type cudyNightSchedule struct {
 	start, end time.Time
 	enabled    bool
+	discount   int64
+	location   *time.Location
 }
 
 func (w cudyNightWindow) schedule() (cudyNightSchedule, error) {
@@ -82,7 +85,14 @@ func (w cudyNightWindow) schedule() (cudyNightSchedule, error) {
 	if w.Mode != "zero_rated" && w.Mode != "separate_pool" {
 		return cudyNightSchedule{}, errors.New("night_mode must be zero_rated or separate_pool")
 	}
-	return cudyNightSchedule{start, end, true}, nil
+	discount := 100
+	if w.DiscountPct != nil {
+		discount = *w.DiscountPct
+	}
+	if discount < 0 || discount > 100 {
+		return cudyNightSchedule{}, errors.New("night discount must be between 0 and 100")
+	}
+	return cudyNightSchedule{start, end, true, int64(discount), cudyBillingLocation}, nil
 }
 
 func cudyWindowFromQuery(q url.Values) (cudyNightWindow, error) {
@@ -106,20 +116,19 @@ func (s cudyNightSchedule) seconds(from, to int64) int64 {
 	if !s.enabled {
 		return 0
 	}
-	// LabOps stores these as router-local wall-clock times.
-	day := cudyDayStart(from, cudyBillingLocation)
+	day := cudyDayStart(from, s.location)
 	wraps := s.end.Before(s.start)
 	if wraps {
 		day = day.AddDate(0, 0, -1)
 	}
 	var seconds int64
 	for ; day.Unix() < to; day = day.AddDate(0, 0, 1) {
-		start := day.Add(time.Duration(s.start.Hour()*60+s.start.Minute()) * time.Minute)
-		end := day
+		start := time.Date(day.Year(), day.Month(), day.Day(), s.start.Hour(), s.start.Minute(), 0, 0, s.location)
+		endDay := day
 		if wraps {
-			end = end.AddDate(0, 0, 1)
+			endDay = day.AddDate(0, 0, 1)
 		}
-		end = end.Add(time.Duration(s.end.Hour()*60+s.end.Minute()) * time.Minute)
+		end := time.Date(endDay.Year(), endDay.Month(), endDay.Day(), s.end.Hour(), s.end.Minute(), 0, 0, s.location)
 		seconds += max(0, min(to, end.Unix())-max(from, start.Unix()))
 	}
 	return seconds
@@ -176,7 +185,7 @@ func (b cudyWANHour) spans(now int64) []cudyWANSpan {
 }
 
 type cudyWANAmounts struct {
-	Total, Night, Covered int64
+	Total, Night, Discounted, Covered int64
 }
 
 func cudyPortion(bytes, through, span int64) int64 {
@@ -192,12 +201,13 @@ func (s cudyWANSpan) slice(start, end int64, schedule cudyNightSchedule) cudyWAN
 	total := cudyPortion(s.Total, to-s.Start, width) - cudyPortion(s.Total, from-s.Start, width)
 	night := cudyPortion(total, schedule.seconds(from, to), to-from)
 	covered := cudyPortion(s.Covered, to-s.Start, width) - cudyPortion(s.Covered, from-s.Start, width)
-	return cudyWANAmounts{total, night, covered}
+	return cudyWANAmounts{total, night, cudyPortion(night, schedule.discount, 100), covered}
 }
 
 func (a *cudyWANAmounts) add(b cudyWANAmounts) {
 	a.Total += b.Total
 	a.Night += b.Night
+	a.Discounted += b.Discounted
 	a.Covered += b.Covered
 }
 
@@ -256,6 +266,7 @@ func measureCudyLedger(buckets []cudyWANHour, cycle cudyActiveCycle, start, end,
 		}
 	}
 	schedule, _ := cycle.NightWindow.schedule() // Validated at ledger load or request parsing.
+	schedule.location = loc
 	var amounts cudyWANAmounts
 	for _, bucket := range buckets {
 		matched := false
@@ -270,6 +281,7 @@ func measureCudyLedger(buckets []cudyWANHour, cycle cudyActiveCycle, start, end,
 					row := &out.Daily[byDay[day.Unix()]]
 					row.TotalBytes += slice.Total
 					row.NightBytes += slice.Night
+					row.BillableBytes += slice.Total - slice.Discounted
 					row.covered += slice.Covered
 				}
 				if !out.Available {
@@ -287,7 +299,6 @@ func measureCudyLedger(buckets []cudyWANHour, cycle cudyActiveCycle, start, end,
 	}
 	for i := range out.Daily {
 		day := &out.Daily[i]
-		day.BillableBytes = day.TotalBytes - day.NightBytes
 		day.UsedBytes = day.BillableBytes
 		day.MissingHours = max(0, day.MissingHours-float64(day.covered)/3600)
 	}
@@ -296,7 +307,7 @@ func measureCudyLedger(buckets []cudyWANHour, cycle cudyActiveCycle, start, end,
 		out.DeltaBytes = &amounts.Total
 		out.TotalWANBytes = &amounts.Total
 		out.NightBytes = &amounts.Night
-		out.BillableBytes = new(amounts.Total - amounts.Night)
+		out.BillableBytes = new(amounts.Total - amounts.Discounted)
 		out.CoverageSeconds = amounts.Covered
 		out.CoveragePct = float64(amounts.Covered) * 100 / float64(end-start)
 		out.BytesPerDay = cudyDailyPace(*out.BillableBytes, amounts.Covered)

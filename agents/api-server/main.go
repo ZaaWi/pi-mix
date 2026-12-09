@@ -177,6 +177,8 @@ func main() {
 	http.HandleFunc("/api/cudy/clients/history", handleCudyClientsHistory)
 	http.HandleFunc("/api/cudy/usage", handleCudyUsage)
 	http.HandleFunc("/api/cudy/cycles", handleCudyCycles)
+	http.HandleFunc("/api/cudy/cycles/{id}", handleCudyCycleEdit)
+	http.HandleFunc("GET /api/internal/rollup-health", handleRollupHealth)
 	http.HandleFunc("/api/cudy/router", handleCudyRouter)
 	http.HandleFunc("/api/cudy/devices/usage", handleCudyDeviceUsage)
 	http.HandleFunc("/api/cudy/config", handleCudyConfig)

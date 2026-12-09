@@ -263,13 +263,25 @@ export interface SensorData {
   cudy?: CudyState;
 }
 
-export interface CudyCycle {
+export interface EditableCudyCycle {
   id: string;
   label: string;
   start_ts: number;
   end_ts: number | null;
   timezone: string;
   allowance_bytes: number;
+  notes: string;
+  night_window: {
+    enabled: boolean;
+    mode: 'zero_rated' | 'separate_pool';
+    start_time: string;
+    end_time: string;
+    discount_pct?: number;
+    night_allowance_bytes?: number;
+  };
+}
+
+export interface CudyCycle extends EditableCudyCycle {
   used_bytes: number | null;
   coverage_pct: number;
   usage_source?: string;
@@ -300,7 +312,7 @@ export interface CudyCycle {
 
 export interface CudyCycleLedger {
   version: number;
-  active_cycle: CudyCycle;
+  active_cycle: CudyCycle | null;
   cycles: CudyCycle[];
 }
 

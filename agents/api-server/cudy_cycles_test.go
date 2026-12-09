@@ -290,3 +290,21 @@ func TestCudyLedgerWithoutActiveCycle(t *testing.T) {
 		}
 	}
 }
+
+func TestCudyPartialNightDiscount(t *testing.T) {
+	start := time.Date(2026, 11, 8, 0, 0, 0, 0, cudyBillingLocation).Unix()
+	end := start + 3600
+	cycle := cudyActiveCycle{StartTS: start, EndTS: &end, NightWindow: cudyNightWindow{
+		Enabled: true, Mode: "zero_rated", Start: "00:00", End: "00:30", DiscountPct: new(50),
+	}}
+	buckets := []cudyWANHour{{Hour: start, Total: 120, Covered: 3600}}
+	cycleUsage := measureCudyLedger(buckets, cycle, start, end, end, true)
+	if *cycleUsage.BillableBytes != 90 || *cycleUsage.NightBytes != 60 || cycleUsage.Daily[0].BillableBytes != 90 {
+		t.Fatalf("unexpected discounted totals: %+v / %+v", cycleUsage, cycleUsage.Daily)
+	}
+	devices := summarizeCudyDeviceUsage(nil, buckets, nil, time.Unix(end, 0), cycle, 7)
+	if devices.BillableBytes != 90 || devices.NightBytes != 60 || len(devices.Devices) != 1 ||
+		devices.Devices[0].BillableBytes != 90 || devices.Devices[0].TotalWANBytes != 120 {
+		t.Fatalf("unexpected discounted device totals: %+v", devices)
+	}
+}

@@ -3,6 +3,10 @@ kind: Service
 metadata:
   name: serial-bridge
   namespace: iot
+  labels:
+    app.kubernetes.io/name: serial-bridge
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 spec:
   selector:
     app: serial-bridge

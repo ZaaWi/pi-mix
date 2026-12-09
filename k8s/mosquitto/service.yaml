@@ -3,6 +3,10 @@ kind: Service
 metadata:
   name: mosquitto
   namespace: iot
+  labels:
+    app.kubernetes.io/name: mosquitto
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 spec:
   selector:
     app: mosquitto

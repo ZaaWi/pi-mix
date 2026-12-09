@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Database, ExternalLink } from 'lucide-react';
+import { Database } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { CudyCycleControls } from './CudyCycleEditor';
 import type { CudyCellular, CudyCycle, CudyCycleLedger, CudyUsage, CudyUsageConfig } from '../types';
 import { fmtGiB, GB, readNumber } from '../lib/cudy';
 import { CudyDeviceUsagePanel } from './CudyDeviceUsagePanel';
@@ -92,6 +93,7 @@ export function CudyUsagePanel({ usage, config, cellular }: {
   const [ledger, setLedger] = useState<CudyCycleLedger>();
   const [selectedID, setSelectedID] = useState('');
   const [error, setError] = useState('');
+  const [cycleRevision, setCycleRevision] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -114,7 +116,7 @@ export function CudyUsagePanel({ usage, config, cellular }: {
       clearInterval(timer);
       controller.abort();
     };
-  }, []);
+  }, [cycleRevision]);
 
   const active = ledger?.active_cycle;
   const historical = ledger?.cycles.filter(cycle => cycle.end_ts != null) ?? [];
@@ -133,17 +135,18 @@ export function CudyUsagePanel({ usage, config, cellular }: {
     <section className="glass glass-panel cudy-section" aria-labelledby="cudy-cycle-title">
       <div className="cudy-section-head cudy-cycle-header">
         <h2 className="cudy-section-title" id="cudy-cycle-title"><Database color="#38bdf8" aria-hidden="true" />Plan &amp; Billing Cycle</h2>
-        <a className="cudy-labops-link" href="https://labops.pi">Managed in LabOps <ExternalLink size={13} aria-hidden="true" /></a>
+        {ledger && <CudyCycleControls cycle={cycle} active={active} version={ledger.version} unit="GiB"
+          onSaved={(id, isActive) => { setSelectedID(isActive ? '' : id); setCycleRevision(revision => revision + 1); }} />}
       </div>
-      {active && <label className="cudy-cycle-picker">
+      {(active || historical.length > 0) && <label className="cudy-cycle-picker">
         <span>Billing cycle</span>
         <select value={selected?.id ?? ''} onChange={event => setSelectedID(event.target.value)}>
-          <option value="">Current Cycle · {shortLabel(active.label)}</option>
+          <option value="">{active ? `Current Cycle · ${shortLabel(active.label)}` : 'Choose a cycle'}</option>
           {historical.map(item => <option key={item.id} value={item.id}>{shortLabel(item.label)}</option>)}
         </select>
       </label>}
       {error && <p className="cudy-empty" role="status">{error}</p>}
-      {!cycle && !error && <p className="cudy-empty">Loading billing cycles…</p>}
+      {!cycle && !error && <p className="cudy-empty">{ledger ? 'No cycle selected.' : 'Loading billing cycles…'}</p>}
       {cycle && <CycleStats cycle={cycle} />}
       <details className="cudy-firmware">
         <summary>Live router firmware counters</summary>

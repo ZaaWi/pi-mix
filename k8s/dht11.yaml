@@ -4,6 +4,9 @@ metadata:
   name: dht11
   namespace: iot
   labels:
+    app.kubernetes.io/name: dht11
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: dht11
 spec:
   replicas: 1

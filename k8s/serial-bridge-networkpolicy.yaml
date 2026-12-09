@@ -3,6 +3,10 @@ kind: NetworkPolicy
 metadata:
   name: serial-bridge-access
   namespace: iot
+  labels:
+    app.kubernetes.io/name: serial-bridge-access
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 spec:
   podSelector:
     matchLabels:

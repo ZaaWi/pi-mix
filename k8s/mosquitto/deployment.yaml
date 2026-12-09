@@ -4,6 +4,9 @@ metadata:
   name: mosquitto
   namespace: iot
   labels:
+    app.kubernetes.io/name: mosquitto
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: mosquitto
 spec:
   replicas: 1

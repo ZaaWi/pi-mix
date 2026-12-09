@@ -27,7 +27,7 @@ const (
 	cudyClientsKey       = "pi-mix:cudy:clients"
 	cudyDeviceUsageKey   = "pi-mix:cudy:device_usage:1h"
 	cudyConfigKey        = "pi-mix:cudy:config"
-	cudyCyclesKey        = "pi-mix:cudy:cycles"
+	cudyCyclesKey        = "pi-mix:cudy:cycles:canonical"
 	cudyClientLeaveDelay = int64(10 * 60)
 )
 
@@ -1174,6 +1174,7 @@ type cudyActiveCycle struct {
 	AllowanceBytes      int64           `json:"allowance_bytes"`
 	Label               string          `json:"label"`
 	Timezone            string          `json:"timezone"`
+	ResetDay            int             `json:"reset_day,omitempty"`
 	NightWindow         cudyNightWindow `json:"night_window"`
 	ClosedBillableBytes *int64          `json:"closed_billable_bytes,omitempty"`
 	ClosedNightBytes    *int64          `json:"closed_night_bytes,omitempty"`
@@ -1311,6 +1312,17 @@ func loadCudyConfig(ctx context.Context, store redisCudyStore, usageConfig map[s
 	return resp
 }
 
+func configForCycle(cycle *cudyActiveCycle) cudyConfigResponse {
+	day := cycle.ResetDay
+	if day == 0 {
+		day = time.Unix(cycle.StartTS, 0).In(cudyCycleLocation(*cycle)).Day()
+	}
+	return cudyConfigResponse{
+		ActiveCycle: cycle, PlanCapBytes: cycle.AllowanceBytes, PlanCapGB: float64(cycle.AllowanceBytes) / (1 << 30),
+		ResetDay: day, Source: "pi-mix", Configured: true,
+	}
+}
+
 func handleCudyConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -1324,10 +1336,7 @@ func handleCudyConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		var cfg cudyConfigResponse
 		if cycle != nil {
-			cfg = cudyConfigResponse{
-				ActiveCycle: cycle, PlanCapBytes: cycle.AllowanceBytes, PlanCapGB: float64(cycle.AllowanceBytes) / (1 << 30),
-				ResetDay: time.Unix(cycle.StartTS, 0).In(cudyBillingLocation).Day(), Source: "labops", Configured: true,
-			}
+			cfg = configForCycle(cycle)
 		} else {
 			cfg = loadCudyConfig(ctx, store, cudyUsageConfigSnapshot())
 		}
@@ -1378,8 +1387,30 @@ func handlePutCudyConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cycle != nil {
-		http.Error(w, "billing cycles are managed in LabOps", http.StatusConflict)
-		return
+		raw, _ := json.Marshal(body)
+		resp, err := ingestorRequest(r, "/internal/cudy/config", strings.NewReader(string(raw)))
+		if err != nil {
+			log.Printf("update Cudy cycle config: %v", err)
+			http.Error(w, "cycle storage is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			if resp.StatusCode != http.StatusOK {
+				w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+				w.WriteHeader(resp.StatusCode)
+				io.Copy(w, resp.Body)
+				return
+			}
+			var saved cudyActiveCycle
+			if err := json.NewDecoder(resp.Body).Decode(&saved); err != nil || saved.ID == "" {
+				http.Error(w, "cycle configuration unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(configForCycle(&saved))
+			return
+		}
 	}
 	values, err := loadCudyConfigValues(ctx, store)
 	if err != nil {
@@ -1458,6 +1489,8 @@ type cudyDeviceUsage struct {
 	WANSharePct               float64             `json:"wan_share_pct"`
 	burnBytes, nightBurnBytes int64
 	recent1, recent3          int64
+
+	discountedBurnBytes int64
 }
 
 type cudyDeviceUsageResponse struct {
@@ -1522,6 +1555,7 @@ func summarizeCudyDeviceUsage(members []string, buckets []cudyWANHour, clients m
 		}
 	}
 	schedule, _ := cycle.NightWindow.schedule()
+	schedule.location = cudyCycleLocation(cycle)
 	var burnCovered, recentCovered1, recentCovered3 int64
 	for _, bucket := range buckets {
 		ts := bucket.Hour
@@ -1537,6 +1571,7 @@ func summarizeCudyDeviceUsage(members []string, buckets []cudyWANHour, clients m
 		resp.LatestBucketTS = ts
 		resp.WANBytes += window.Total
 		resp.NightBytes += window.Night
+		resp.BillableBytes += window.Total - window.Discounted
 		rows := attribution[ts]
 		if len(rows) > 0 {
 			resp.CycleHours++
@@ -1603,7 +1638,6 @@ func summarizeCudyDeviceUsage(members []string, buckets []cudyWANHour, clients m
 	}
 	cycleUsage, _ := summarizeCudyCycle(cycle, buckets, now.Unix())
 	resp.UsedBytes, resp.CoveragePct, resp.ForecastStatus = cycleUsage.BillableBytes, cycleUsage.CoveragePct, cycleUsage.ForecastStatus
-	resp.BillableBytes = resp.WANBytes - resp.NightBytes
 	recentRate := func(bytes, seconds int64) *float64 {
 		if seconds <= 0 {
 			return nil
@@ -1612,11 +1646,10 @@ func summarizeCudyDeviceUsage(members []string, buckets []cudyWANHour, clients m
 	}
 	for _, device := range devices {
 		device.TotalWANBytes = device.CycleBytes
-		device.BillableBytes = device.CycleBytes - device.NightBytes
 		device.CycleGB = float64(device.CycleBytes) / (1 << 30)
 		device.TodayGB = float64(device.TodayBytes) / (1 << 30)
 		device.BurnBytesDay = cudyDailyPace(device.burnBytes, burnCovered)
-		device.BillableBurnBytesDay = cudyDailyPace(device.burnBytes-device.nightBurnBytes, burnCovered)
+		device.BillableBurnBytesDay = cudyDailyPace(device.burnBytes-device.discountedBurnBytes, burnCovered)
 		device.NightBurnBytesDay = cudyDailyPace(device.nightBurnBytes, burnCovered)
 		if device.BurnBytesDay != nil {
 			device.BurnRateGBDay = new(*device.BurnBytesDay / (1 << 30))
@@ -1645,12 +1678,17 @@ func addCudyDeviceAmounts(device *cudyDeviceUsage, from, to, all int64, window, 
 	part := func(bytes int64) int64 {
 		return cudyPortion(bytes, to, all) - cudyPortion(bytes, from, all)
 	}
-	// Allocate each pool separately so rounding cannot produce negative billable bytes.
-	device.CycleBytes += part(window.Total-window.Night) + part(window.Night)
-	device.NightBytes += part(window.Night)
+	// Allocate daytime, charged night and discounted night bytes independently.
+	charged := part(window.Total-window.Night) + part(window.Night-window.Discounted)
+	free := part(window.Discounted)
+	device.CycleBytes += charged + free
+	device.BillableBytes += charged
+	device.NightBytes += part(window.Night-window.Discounted) + free
 	device.TodayBytes += part(today)
-	device.burnBytes += part(burn.Total-burn.Night) + part(burn.Night)
-	device.nightBurnBytes += part(burn.Night)
+	burnFree := part(burn.Discounted)
+	device.burnBytes += part(burn.Total-burn.Night) + part(burn.Night-burn.Discounted) + burnFree
+	device.nightBurnBytes += part(burn.Night-burn.Discounted) + burnFree
+	device.discountedBurnBytes += burnFree
 	device.recent1 += part(recent1)
 	device.recent3 += part(recent3)
 }

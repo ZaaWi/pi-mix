@@ -4,6 +4,9 @@ metadata:
   name: scale
   namespace: iot
   labels:
+    app.kubernetes.io/name: scale
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: scale
 spec:
   replicas: 1

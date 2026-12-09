@@ -193,8 +193,12 @@ func summarizeCudyCycle(cycle cudyActiveCycle, buckets []cudyWANHour, now int64)
 	if cycle.EndTS == nil {
 		loc := cudyCycleLocation(cycle)
 		start := time.Unix(cycle.StartTS, 0).In(loc)
+		day := start.Day()
+		if cycle.ResetDay != 0 {
+			day = cycle.ResetDay
+		}
 		last := time.Date(start.Year(), start.Month()+2, 0, 0, 0, 0, 0, loc).Day()
-		estimated := time.Date(start.Year(), start.Month()+1, min(start.Day(), last), start.Hour(), start.Minute(), start.Second(), 0, loc).Unix()
+		estimated := time.Date(start.Year(), start.Month()+1, min(day, last), start.Hour(), start.Minute(), start.Second(), 0, loc).Unix()
 		out.EstimatedEndTS = &estimated
 		out.DaysRemaining = float64(max(int64(0), estimated-now)) / float64(cudyDay)
 		if out.RemainingBytes != nil && out.DaysRemaining > 0 {
@@ -212,8 +216,12 @@ func summarizeCudyCycle(cycle cudyActiveCycle, buckets []cudyWANHour, now int64)
 }
 
 func handleCudyCycles(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		relayCycleChange(w, r, "/internal/cudy/cycles")
+		return
+	}
 	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}

@@ -4,6 +4,9 @@ metadata:
   name: dashboard
   namespace: iot
   labels:
+    app.kubernetes.io/name: dashboard
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: dashboard
 spec:
   replicas: 1
@@ -41,6 +44,10 @@ kind: Service
 metadata:
   name: dashboard
   namespace: iot
+  labels:
+    app.kubernetes.io/name: dashboard
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 spec:
   selector:
     app: dashboard
@@ -54,6 +61,10 @@ kind: Ingress
 metadata:
   name: dashboard-ingress
   namespace: iot
+  labels:
+    app.kubernetes.io/name: dashboard-ingress
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: web
 spec:

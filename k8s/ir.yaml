@@ -4,6 +4,9 @@ metadata:
   name: ir
   namespace: iot
   labels:
+    app.kubernetes.io/name: ir
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
     app: ir
 spec:
   replicas: 1
@@ -78,5 +81,9 @@ kind: ConfigMap
 metadata:
   name: ir-actions
   namespace: iot
+  labels:
+    app.kubernetes.io/name: ir-actions
+    app.kubernetes.io/part-of: pi-mix
+    app.kubernetes.io/managed-by: argocd
 data:
   ir-actions.json: "{\n  \"codes\": {}\n}\n"

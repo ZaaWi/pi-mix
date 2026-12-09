@@ -947,6 +947,12 @@ func TestCudyCycleStartClampsToMonthInBillingZone(t *testing.T) {
 	}
 }
 
+type testIngestorTransport func(*http.Request) (*http.Response, error)
+
+func (transport testIngestorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return transport(r)
+}
+
 func TestCudyConfigUsesLedger(t *testing.T) {
 	store := newFakeCudyStore()
 	store.vals[cudyConfigKey] = `{"plan_cap_gb":50,"reset_day":7}`
@@ -958,12 +964,27 @@ func TestCudyConfigUsesLedger(t *testing.T) {
 	handleCudyConfig(rec, httptest.NewRequest("GET", "/api/cudy/config", nil))
 	var config cudyConfigResponse
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &config) != nil || config.ActiveCycle == nil ||
-		config.ActiveCycle.StartTS != 1796680837 || config.PlanCapGB != 300 || config.Source != "labops" {
+		config.ActiveCycle.StartTS != 1796680837 || config.PlanCapGB != 300 || config.Source != "pi-mix" {
 		t.Fatalf("unexpected ledger config: %d %s", rec.Code, rec.Body.String())
 	}
+	previous := ingestorClient.Transport
+	t.Cleanup(func() { ingestorClient.Transport = previous })
+	ingestorClient.Transport = testIngestorTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		var body map[string]float64
+		if r.Method != http.MethodPut || r.URL.Path != "/internal/cudy/config" ||
+			json.NewDecoder(r.Body).Decode(&body) != nil || body["plan_cap_gb"] != 25 || body["reset_day"] != 9 {
+			http.Error(w, "unexpected config request", http.StatusBadRequest)
+			return w.Result(), nil
+		}
+		w.Write([]byte(`{"id":"current","start_ts":1796680837,"allowance_bytes":26843545600,"reset_day":9}`))
+		return w.Result(), nil
+	})
+
 	rec = httptest.NewRecorder()
-	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"plan_cap_gb":25}`)))
-	if rec.Code != http.StatusConflict || len(store.calls) != 2 {
-		t.Fatalf("legacy config mutation was not blocked: %d %v", rec.Code, store.calls)
+	handleCudyConfig(rec, httptest.NewRequest("PUT", "/api/cudy/config", strings.NewReader(`{"plan_cap_gb":25,"reset_day":9}`)))
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &config) != nil ||
+		config.ActiveCycle == nil || config.ActiveCycle.ID != "current" || config.PlanCapGB != 25 || config.ResetDay != 9 {
+		t.Fatalf("legacy config mutation failed: %d %s", rec.Code, rec.Body)
 	}
 }
