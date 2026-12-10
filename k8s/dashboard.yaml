@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
       - name: dashboard
-        image: ghcr.io/zaawi/pi-mix-dashboard:18bfbdffccba32e9955c0fb8a5afb575c933296f
+        image: ghcr.io/zaawi/pi-mix-dashboard:dd2f07b0dd8d92ca9eee95742612d876cccf6eaa
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 80

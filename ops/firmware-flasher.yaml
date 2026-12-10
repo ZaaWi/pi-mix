@@ -9,7 +9,7 @@ spec:
       restartPolicy: Never
       containers:
       - name: flasher
-        image: ghcr.io/zaawi/pi-mix-firmware:18bfbdffccba32e9955c0fb8a5afb575c933296f
+        image: ghcr.io/zaawi/pi-mix-firmware:dd2f07b0dd8d92ca9eee95742612d876cccf6eaa
         env:
         - name: BRIDGE_CONTROL_TOKEN
           valueFrom:

@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
       - name: scale
-        image: ghcr.io/zaawi/pi-mix-scale:18bfbdffccba32e9955c0fb8a5afb575c933296f
+        image: ghcr.io/zaawi/pi-mix-scale:dd2f07b0dd8d92ca9eee95742612d876cccf6eaa
         imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
