@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: api-server
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: api-server
     app.kubernetes.io/part-of: pi-mix
@@ -26,7 +26,7 @@ spec:
         - name: MQTT_BROKER
           value: tcp://mosquitto:1883
         - name: INGESTOR_URL
-          value: http://ingestor-internal.database.svc.cluster.local:8080
+          value: http://ingestor-internal.pi-mix.svc.cluster.local:8080
         - name: MQTT_USERNAME
           valueFrom:
             secretKeyRef:
@@ -83,7 +83,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: api-server
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: api-server
     app.kubernetes.io/part-of: pi-mix

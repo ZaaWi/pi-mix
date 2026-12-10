@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: mosquitto-config
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: mosquitto-config
     app.kubernetes.io/part-of: pi-mix

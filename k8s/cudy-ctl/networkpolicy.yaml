@@ -1,16 +1,16 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: cudy-collector
-  namespace: cudy
+  name: cudy-ctl
+  namespace: pi-mix
   labels:
-    app.kubernetes.io/name: cudy-collector
+    app.kubernetes.io/name: cudy-ctl
     app.kubernetes.io/part-of: pi-mix
     app.kubernetes.io/managed-by: argocd
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: cudy-collector
+      app.kubernetes.io/name: cudy-ctl
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
@@ -23,7 +23,7 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: iot
+              kubernetes.io/metadata.name: pi-mix
           podSelector:
             matchLabels:
               app: mosquitto

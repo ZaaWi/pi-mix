@@ -1,10 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: cudy-collector
-  namespace: cudy
+  name: cudy-ctl
+  namespace: pi-mix
   labels:
-    app.kubernetes.io/name: cudy-collector
+    app.kubernetes.io/name: cudy-ctl
     app.kubernetes.io/part-of: pi-mix
     app.kubernetes.io/managed-by: argocd
 spec:
@@ -13,11 +13,11 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: cudy-collector
+      app.kubernetes.io/name: cudy-ctl
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: cudy-collector
+        app.kubernetes.io/name: cudy-ctl
         app.kubernetes.io/part-of: pi-mix
         app.kubernetes.io/managed-by: argocd
     spec:
@@ -33,28 +33,28 @@ spec:
           type: RuntimeDefault
       containers:
         - name: collector
-          image: ghcr.io/zaawi/cudy-ctl:0.1.0
+          image: ghcr.io/zaawi/cudy-ctl:6a1fadb7aae957ee0ec80af9723752fac5d837f9@sha256:0fe0c7ffc9633f89f5676a8d5c800789078b524793806420f1dbaa775ad37583
           imagePullPolicy: IfNotPresent
           command: ["cudy-ctl"]
           args: ["daemon", "--listen", ":8080"]
           envFrom:
             - configMapRef:
-                name: cudy-collector
+                name: cudy-ctl
           env:
             - name: CUDY_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: cudy-collector
+                  name: cudy-mqtt-credentials
                   key: CUDY_PASSWORD
             - name: CUDY_MQTT_USERNAME
               valueFrom:
                 secretKeyRef:
-                  name: cudy-collector
+                  name: cudy-mqtt-credentials
                   key: MQTT_USERNAME
             - name: CUDY_MQTT_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: cudy-collector
+                  name: cudy-mqtt-credentials
                   key: MQTT_PASSWORD
           ports:
             - name: health

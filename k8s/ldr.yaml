@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ldr
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: ldr
     app.kubernetes.io/part-of: pi-mix

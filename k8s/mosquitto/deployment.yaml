@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: mosquitto
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: mosquitto
     app.kubernetes.io/part-of: pi-mix

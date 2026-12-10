@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ir
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: ir
     app.kubernetes.io/part-of: pi-mix
@@ -80,7 +80,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ir-actions
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: ir-actions
     app.kubernetes.io/part-of: pi-mix

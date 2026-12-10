@@ -1,8 +1,0 @@
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: cudy
-  labels:
-    app.kubernetes.io/name: cudy-collector
-    app.kubernetes.io/part-of: pi-mix
-    app.kubernetes.io/managed-by: argocd

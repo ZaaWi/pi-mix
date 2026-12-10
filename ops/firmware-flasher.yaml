@@ -2,7 +2,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: firmware-flasher
-  namespace: iot
+  namespace: pi-mix
 spec:
   template:
     spec:

@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: serial-bridge
-  namespace: iot
+  namespace: pi-mix
   labels:
     app.kubernetes.io/name: serial-bridge
     app.kubernetes.io/part-of: pi-mix

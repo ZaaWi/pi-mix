@@ -1,17 +1,17 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: cudy-collector
-  namespace: cudy
+  name: cudy-ctl
+  namespace: pi-mix
   labels:
-    app.kubernetes.io/name: cudy-collector
+    app.kubernetes.io/name: cudy-ctl
     app.kubernetes.io/part-of: pi-mix
     app.kubernetes.io/managed-by: argocd
 data:
   CUDY_BASE_URL: "http://192.168.10.1"
   CUDY_USER: "admin"
   CUDY_SINKS: "mqtt"
-  CUDY_MQTT_HOST: "mosquitto.iot.svc.cluster.local"
+  CUDY_MQTT_HOST: "mosquitto.pi-mix.svc.cluster.local"
   CUDY_MQTT_PORT: "1883"
   CUDY_MQTT_TOPIC_PREFIX: "cudy"
   CUDY_MQTT_QOS: "1"
