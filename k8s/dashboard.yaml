@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
       - name: dashboard
-        image: docker.io/mhmdzawi/pi-mix-dashboard:20261208-wan-ledger
+        image: ghcr.io/zaawi/pi-mix-dashboard:18bfbdffccba32e9955c0fb8a5afb575c933296f
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 80

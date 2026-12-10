@@ -22,7 +22,7 @@ spec:
         kubernetes.io/hostname: vaio-server
       containers:
       - name: ingestor
-        image: docker.io/mhmdzawi/pi-mix-ingestor:20261208-wan-ledger
+        image: ghcr.io/zaawi/pi-mix-ingestor:18bfbdffccba32e9955c0fb8a5afb575c933296f
         imagePullPolicy: IfNotPresent
         env:
         - name: MQTT_BROKER
