@@ -24,7 +24,9 @@ spec:
         imagePullPolicy: IfNotPresent
         env:
         - name: MQTT_BROKER
-          value: tcp://mosquitto.iot.svc.cluster.local:1883
+          value: tcp://mosquitto:1883
+        - name: INGESTOR_URL
+          value: http://ingestor-internal.database.svc.cluster.local:8080
         - name: MQTT_USERNAME
           valueFrom:
             secretKeyRef:

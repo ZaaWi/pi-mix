@@ -20,7 +20,7 @@ var ingestorClient = &http.Client{
 func ingestorRequest(r *http.Request, path string, body io.Reader) (*http.Response, error) {
 	base := os.Getenv("INGESTOR_URL")
 	if base == "" {
-		base = "http://ingestor-internal.database.svc.cluster.local:8090"
+		base = "http://ingestor-internal:8080"
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(base, "/")+path, body)
 	if err != nil {

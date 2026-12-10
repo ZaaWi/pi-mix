@@ -2,7 +2,9 @@ name: Test and build sensor services
 on:
   push:
     branches: [main, 'feat/**']
-    paths: ['agents/**', 'web/**', 'firmware/**', 'tests/**', '.github/workflows/build.yml']
+    paths: ['agents/**', 'web/**', 'firmware/**', 'tests/**', 'k8s/**', 'ops/firmware-flasher.yaml', '.github/workflows/build.yml']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,6 +13,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   test:
+    if: >-
+      ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: bump images') }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -42,7 +46,7 @@ jobs:
           cache: false
       - run: |
           for module in agents/api-server agents/ingestor agents/ir agents/serial-bridge; do
-            (cd "$module" && go test ./...)
+            (cd "$module" && go test -count=1 ./...)
           done
       - uses: actions/setup-node@v4
         with:
@@ -51,35 +55,42 @@ jobs:
         working-directory: web
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
   build:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: test
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     strategy:
       max-parallel: 3
       matrix:
         include:
-          - {name: api-server, context: agents/api-server, platforms: 'linux/amd64,linux/arm64'}
-          - {name: ingestor, context: agents/ingestor, platforms: 'linux/amd64,linux/arm64'}
-          - {name: dashboard, context: web, platforms: 'linux/amd64,linux/arm64'}
-          - {name: dht11, context: agents/dht11, platforms: linux/arm64}
-          - {name: ldr, context: agents/ldr, platforms: linux/arm64}
-          - {name: scale, context: agents/scale, platforms: linux/arm64}
-          - {name: ir, context: agents/ir, platforms: linux/arm64}
-          - {name: serial-bridge, context: agents/serial-bridge, platforms: linux/arm64}
-          - {name: firmware, context: firmware, platforms: linux/arm64}
+          - {name: api-server, context: agents/api-server}
+          - {name: ingestor, context: agents/ingestor}
+          - {name: dashboard, context: web}
+          - {name: dht11, context: agents/dht11}
+          - {name: ldr, context: agents/ldr}
+          - {name: scale, context: agents/scale}
+          - {name: ir, context: agents/ir}
+          - {name: serial-bridge, context: agents/serial-bridge}
+          - {name: firmware, context: firmware}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
-          platforms: ${{ matrix.platforms }}
+          platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ secrets.DOCKER_USERNAME }}/pi-mix-${{ matrix.name }}:${{ github.sha }}
+          tags: |
+            ghcr.io/zaawi/pi-mix-${{ matrix.name }}:${{ github.sha }}
+            ghcr.io/zaawi/pi-mix-${{ matrix.name }}:latest
   update-manifests:
     needs: build
     runs-on: ubuntu-latest
@@ -88,23 +99,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: main
       - name: Update images together after all builds succeed
         env:
           IMAGE_SHA: ${{ github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$IMAGE_SHA" || { echo 'Source advanced; a newer build will publish its images.'; exit 0; }
           python3 - <<'PY'
-          import os, pathlib, re
-          for p in list(pathlib.Path('k8s').rglob('*.yaml'))+[pathlib.Path('ops/firmware-flasher.yaml')]:
-              original = p.read_text()
-              updated = re.sub(r'(^[ \t]*image:[ \t]*(?:docker\.io/)?mhmdzawi/pi-mix-[a-z0-9-]+:)[\w.-]+',
-                               lambda m: m[1] + os.environ['IMAGE_SHA'], original, flags=re.MULTILINE)
+          import os
+          from pathlib import Path
+          import re
+
+          image = re.compile(
+              r"^([ \t]*image:[ \t]*)(?:docker\.io/)?(?:mhmdzawi/|ghcr\.io/zaawi/)"
+              r"(pi-mix-(?:api-server|ingestor|dashboard|dht11|ldr|scale|ir|serial-bridge|firmware))"
+              r":[\w][\w.-]*(?=[ \t]*(?:#|$))",
+              re.MULTILINE,
+          )
+          manifests = [*Path("k8s").rglob("*.yaml"), Path("ops/firmware-flasher.yaml")]
+          for manifest in manifests:
+              original = manifest.read_text()
+              updated = image.sub(
+                  lambda match: f"{match[1]}ghcr.io/zaawi/{match[2]}:{os.environ['IMAGE_SHA']}",
+                  original,
+              )
               if updated != original:
-                  p.write_text(updated)
+                  manifest.write_text(updated)
           PY
-          git config user.name 'pi-mix CI'
-          git config user.email 'ci@pi-mix'
           git add k8s ops/firmware-flasher.yaml
-          git diff --cached --quiet || git commit -m "Deploy tested images ${IMAGE_SHA}"
-          git push
+          git diff --cached --quiet && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "ci: bump images to ${IMAGE_SHA}"
+          git push origin HEAD:main

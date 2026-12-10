@@ -12,10 +12,10 @@ import time
 
 import paho.mqtt.client as mqtt
 
-BRIDGE_HOST = os.getenv("BRIDGE_HOST", "serial-bridge.iot.svc.cluster.local")
+BRIDGE_HOST = os.getenv("BRIDGE_HOST", "serial-bridge")
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "9600"))
 POLL_INTERVAL = max(0.1, float(os.getenv("LDR_INTERVAL", "5.0")))
-MQTT_BROKER = os.getenv("MQTT_BROKER", "mosquitto.iot.svc.cluster.local")
+MQTT_BROKER = os.getenv("MQTT_BROKER", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "pi/ldr")
 

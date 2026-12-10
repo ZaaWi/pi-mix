@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	mqttBroker   = env("MQTT_BROKER", "tcp://mosquitto.iot.svc.cluster.local:1883")
+	mqttBroker   = env("MQTT_BROKER", "tcp://mosquitto:1883")
 	mqttTopic    = env("MQTT_TOPIC", "pi/#")
 	port         = env("PORT", "8080")
 	backend      = &http.Client{Timeout: 8 * time.Second}

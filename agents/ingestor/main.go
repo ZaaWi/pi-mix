@@ -857,7 +857,7 @@ func main() {
 	}
 	cancelBackfill()
 
-	opts := mqtt.NewClientOptions().AddBroker(env("MQTT_BROKER", "tcp://mosquitto.iot.svc.cluster.local:1883")).SetClientID(env("MQTT_CLIENT_ID", "pi-mix-ingestor"))
+	opts := mqtt.NewClientOptions().AddBroker(env("MQTT_BROKER", "tcp://mosquitto:1883")).SetClientID(env("MQTT_CLIENT_ID", "pi-mix-ingestor"))
 	// A clean session avoids replaying a broker-queued QoS1 message before
 	// OnConnect has registered the subscription. Such a replay is never acked
 	// and wedges the whole session (no further messages are delivered). The

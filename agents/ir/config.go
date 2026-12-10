@@ -19,10 +19,10 @@ func LoadConfig() Config {
 	return Config{
 		GPIOChip:   env("IR_GPIO_CHIP", "gpiochip0"),
 		GPIOOffset: envInt("IR_GPIO_OFFSET", 17),
-		MQTTBroker: env("MQTT_BROKER", "tcp://mosquitto.iot.svc.cluster.local:1883"),
+		MQTTBroker: env("MQTT_BROKER", "tcp://mosquitto:1883"),
 		MQTTTopic:  env("MQTT_TOPIC", "pi/ir"),
 		ActionFile: env("IR_ACTION_FILE", "/etc/ir-actions.json"),
-		BridgeHost: env("BRIDGE_HOST", "serial-bridge.iot.svc.cluster.local"),
+		BridgeHost: env("BRIDGE_HOST", "serial-bridge"),
 		BridgePort: env("BRIDGE_PORT", "9600"),
 	}
 }

@@ -12,6 +12,9 @@ spec:
     app: ingestor
   ports:
     - name: http
+      port: 8080
+      targetPort: http
+    - name: http-legacy
       port: 8090
       targetPort: http
 ---

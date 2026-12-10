@@ -30,7 +30,7 @@ spec:
         - name: IR_GPIO_OFFSET
           value: '17'
         - name: MQTT_BROKER
-          value: tcp://mosquitto.iot.svc.cluster.local:1883
+          value: tcp://mosquitto:1883
         - name: MQTT_TOPIC
           value: pi/ir
         - name: BRIDGE_HOST

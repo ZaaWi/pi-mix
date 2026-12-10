@@ -6,7 +6,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tar \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://github.com/arduino/arduino-cli/releases/download/v1.5.1/arduino-cli_1.5.1_Linux_ARM64.tar.gz \
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64) archive_arch=64bit ;; \
+      arm64) archive_arch=ARM64 ;; \
+      *) exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/arduino/arduino-cli/releases/download/v1.5.1/arduino-cli_1.5.1_Linux_${archive_arch}.tar.gz" \
     | tar xz -C /usr/local/bin
 
 RUN arduino-cli core install arduino:avr

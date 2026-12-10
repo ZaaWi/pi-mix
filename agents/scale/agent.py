@@ -21,7 +21,7 @@ import paho.mqtt.client as mqtt
 MAC = os.getenv("SCALE_MAC", "50:FB:19:29:54:37").upper()
 SCAN_SEC = int(os.getenv("SCAN_SEC", "5"))
 DEDUP_SEC = int(os.getenv("SCALE_DEDUP_SEC", "30"))
-MQTT_BROKER = os.getenv("MQTT_BROKER", "mosquitto.iot.svc.cluster.local")
+MQTT_BROKER = os.getenv("MQTT_BROKER", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "pi/scale")
 
