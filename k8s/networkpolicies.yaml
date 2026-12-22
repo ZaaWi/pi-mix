@@ -158,6 +158,12 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: home-keep
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dataops
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dataops
       ports:
         - {protocol: TCP, port: 8080}
   egress:
